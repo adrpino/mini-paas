@@ -33,8 +33,8 @@ To achieve the highest degree of security, predictability, and simplicity, we by
 
 - [x] **Phase 0: Runtime Decoupling & The Mock-First Strategy** *(Completed)*
 - [x] **Phase A: Image Building & Transmogrification (Rootless Ext4)** *(Completed)*
-- [ ] **Phase B: Process & VM Lifecycle Management (Firecracker REST Daemon)** *(Next)*
-- [ ] **Phase C: Host & Guest Networking (slirp4netns / Kernel TAP)** *(Pending)*
+- [x] **Phase B: Process & VM Lifecycle Management (Firecracker REST Daemon)** *(Completed)*
+- [ ] **Phase C: Host & Guest Networking (slirp4netns / Kernel TAP)** *(Next)*
 - [ ] **Phase D: Proxy & Scaling Integration (Axum & Reaper)** *(Pending)*
 
 ---
@@ -87,17 +87,12 @@ We keep the local Docker engine **strictly as a build tool** (to compile client 
 
 ---
 
-### [ ] Phase B: Process & VM Lifecycle Management
-**Status: PENDING (Next Step)**
-Instead of writing a custom HTTP connector from scratch, we use modern, actively-maintained Rust libraries:
-* **`firecracker-client` (Specifically `fc-sdk` and `fc-api` from Arcbox Labs):** Highly active, modern, and type-safe SDK generated directly from the Firecracker Swagger specification using the modern `progenitor` code generator.
-
-When waking up an app, `mini-paas` will:
-1. Spawn the `firecracker` daemon subprocess:
-   `firecracker --api-sock /tmp/fc-<app_id>.socket`
-2. Connect to the UNIX domain socket using `firecracker-client::sdk::VmBuilder` in Rust.
-3. Configure the **Boot Source** (loading a minimal host `vmlinux` kernel), **Drives** (pointing to our `/opt/mini-paas/disks/<subdomain>.ext4`), and **Machine Config** (RAM/CPU limits).
-4. Trigger `InstanceStart`.
+### [x] Phase B: Process & VM Lifecycle Management
+**Status: COMPLETED**
+Integrated `firecracker-client` (`fc-sdk` & `fc-api`) with full lifecycle management:
+1. **`src/runtime/firecracker.rs`:** Spawns `firecracker --api-sock /tmp/fc-<id>.socket`, configures boot source (`vmlinux`), root block device (`.ext4`), vCPU count, memory limit, and starts the microVM.
+2. **Safe Resource Teardown:** Handles process termination, unlinking socket paths, and state cleanup.
+3. **Automated Testing Suite:** Created `tests/firecracker_lifecycle_test.rs` testing boot argument formatting, name sanitization, directory provisioning, and missing KVM graceful failure modes.
 
 ---
 

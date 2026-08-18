@@ -5,7 +5,10 @@ use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
 
 use crate::error::AppError;
-use crate::runtime::{AppRuntime, RuntimeEngine, docker::DockerRuntime, mock::LocalMockRuntime};
+use crate::runtime::{
+    AppRuntime, RuntimeEngine, docker::DockerRuntime, firecracker::FirecrackerRuntime,
+    mock::LocalMockRuntime,
+};
 
 /// The shared state passed to all Axum routes.
 pub struct AppState {
@@ -30,6 +33,10 @@ impl AppState {
         let runtime_mode = std::env::var("PAAS_RUNTIME").unwrap_or_else(|_| "docker".to_string());
         let runtime: Arc<dyn AppRuntime> = match runtime_mode.to_lowercase().as_str() {
             "mock" => Arc::new(RuntimeEngine::Mock(LocalMockRuntime::new())),
+            "firecracker" => {
+                let fc_engine = FirecrackerRuntime::new()?;
+                Arc::new(RuntimeEngine::Firecracker(fc_engine))
+            }
             _ => {
                 let docker_engine = DockerRuntime::new()?;
                 Arc::new(RuntimeEngine::Docker(docker_engine))

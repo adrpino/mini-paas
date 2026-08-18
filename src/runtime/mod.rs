@@ -1,10 +1,12 @@
 pub mod docker;
+pub mod firecracker;
 pub mod mock;
 
 use async_trait::async_trait;
 
 use crate::error::AppError;
 use docker::DockerRuntime;
+use firecracker::FirecrackerRuntime;
 use mock::LocalMockRuntime;
 
 /// Unified runtime contract for application orchestration engines (Docker, Local Mock, Firecracker).
@@ -27,6 +29,7 @@ pub trait AppRuntime: Send + Sync {
 pub enum RuntimeEngine {
     Docker(DockerRuntime),
     Mock(LocalMockRuntime),
+    Firecracker(FirecrackerRuntime),
 }
 
 #[async_trait]
@@ -49,6 +52,11 @@ impl AppRuntime for RuntimeEngine {
                     .start_app(image_name, container_port, memory_limit_mb, env_vars)
                     .await
             }
+            Self::Firecracker(engine) => {
+                engine
+                    .start_app(image_name, container_port, memory_limit_mb, env_vars)
+                    .await
+            }
         }
     }
 
@@ -56,6 +64,7 @@ impl AppRuntime for RuntimeEngine {
         match self {
             Self::Docker(engine) => engine.stop_app(instance_id).await,
             Self::Mock(engine) => engine.stop_app(instance_id).await,
+            Self::Firecracker(engine) => engine.stop_app(instance_id).await,
         }
     }
 }

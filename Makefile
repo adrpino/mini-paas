@@ -1,4 +1,4 @@
-.PHONY: help up down db-up db-down db-reset test test-mock test-transmogrifier lint fmt dev clean
+.PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc lint fmt dev clean vm-up vm-down vm-shell
 
 # Default target
 help:
@@ -10,6 +10,10 @@ help:
 	@echo "  make test        - Run entire unit, integration, and transmogrifier test suite"
 	@echo "  make test-mock   - Run fast in-process mock runtime tests (<100ms)"
 	@echo "  make test-disk   - Run rootless ext4 transmogrifier tests"
+	@echo "  make test-fc     - Run Firecracker lifecycle tests"
+	@echo "  make vm-up       - Start local Linux VM with nested KVM (Apple Silicon / Lima)"
+	@echo "  make vm-down     - Stop local Lima development VM"
+	@echo "  make vm-shell    - Open shell inside local Lima development VM"
 	@echo "  make lint        - Run cargo fmt check and clippy with -D warnings"
 	@echo "  make fmt         - Format all Rust code"
 	@echo "  make dev         - Run the mini-paas server locally"
@@ -28,6 +32,16 @@ db-reset:
 	docker compose down -v
 	docker compose up -d db
 
+# Apple Silicon Lima VM with hardware nested KVM
+vm-up:
+	limactl start --name=fc-dev --vm-type=vz --nested-virt=true template://ubuntu || true
+
+vm-down:
+	limactl stop fc-dev
+
+vm-shell:
+	limactl shell fc-dev
+
 test:
 	cargo test -- --nocapture
 
@@ -36,6 +50,9 @@ test-mock:
 
 test-disk:
 	cargo test --test transmogrifier_test -- --nocapture
+
+test-fc:
+	cargo test --test firecracker_lifecycle_test -- --nocapture
 
 lint:
 	cargo fmt --check
