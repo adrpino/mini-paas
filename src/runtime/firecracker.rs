@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use firecracker_client::api::types::{
-    BootSource, Drive, DriveCacheType, DriveIoEngine, MachineConfiguration,
+    BootSource, Drive, DriveCacheType, DriveIoEngine, MachineConfiguration, NetworkInterface,
 };
 use firecracker_client::sdk::VmBuilder;
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
 use tokio::sync::Mutex;
@@ -16,6 +17,9 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 use super::AppRuntime;
+use super::network::{
+    MicroVmNetworkConfig, NetworkMode, TapDeviceGuard, create_microvm_network_config,
+};
 use crate::error::AppError;
 
 /// Pure function: Checks whether Linux KVM hardware virtualization (/dev/kvm) is present and accessible.
@@ -99,6 +103,10 @@ struct ActiveMicroVm {
     child_process: Option<Child>,
     #[allow(dead_code)]
     assigned_port: u16,
+    #[allow(dead_code)]
+    network_config: Option<MicroVmNetworkConfig>,
+    #[allow(dead_code)]
+    tap_guard: Option<TapDeviceGuard>,
 }
 
 /// Firecracker microVM execution engine managing isolated guest Linux kernels over UNIX domain sockets.
@@ -107,6 +115,8 @@ pub struct FirecrackerRuntime {
     kernel_path: PathBuf,
     disks_dir: PathBuf,
     sockets_dir: PathBuf,
+    network_mode: NetworkMode,
+    next_subnet_slot: AtomicU32,
     active_vms: Arc<Mutex<HashMap<String, ActiveMicroVm>>>,
 }
 
@@ -127,6 +137,16 @@ impl FirecrackerRuntime {
         let sockets_dir = std::env::var("FIRECRACKER_SOCKETS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir().join("mini-paas").join("sockets"));
+
+        let network_mode = match std::env::var("FIRECRACKER_NET_MODE")
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str()
+        {
+            "tap" | "kernel_tap" => NetworkMode::KernelTap,
+            "disabled" | "none" => NetworkMode::Disabled,
+            _ => NetworkMode::UserSpaceSlirp,
+        };
 
         create_dir_all(&disks_dir).map_err(|e| {
             AppError(format!(
@@ -149,17 +169,20 @@ impl FirecrackerRuntime {
             kernel_path,
             disks_dir,
             sockets_dir,
+            network_mode,
+            next_subnet_slot: AtomicU32::new(0),
             active_vms: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    /// Creates a FirecrackerRuntime with custom explicit paths (useful for tests).
+    /// Creates a FirecrackerRuntime with custom explicit paths and network mode (useful for tests).
     #[allow(dead_code)]
     pub fn with_config(
         firecracker_bin: PathBuf,
         kernel_path: PathBuf,
         disks_dir: PathBuf,
         sockets_dir: PathBuf,
+        network_mode: NetworkMode,
     ) -> Result<Self, AppError> {
         create_dir_all(&disks_dir).map_err(|e| {
             AppError(format!(
@@ -182,6 +205,8 @@ impl FirecrackerRuntime {
             kernel_path,
             disks_dir,
             sockets_dir,
+            network_mode,
+            next_subnet_slot: AtomicU32::new(0),
             active_vms: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -256,13 +281,31 @@ impl AppRuntime for FirecrackerRuntime {
             )));
         }
 
-        // 5. Configure Boot Source, Drives, and Machine Limits via SDK
-        let boot_args = format_kernel_boot_args(
-            "console=ttyS0 reboot=k panic=1 pci=off init=/init",
-            &env_vars,
-        );
+        // 5. Calculate networking parameters
+        let slot = self.next_subnet_slot.fetch_add(1, Ordering::SeqCst);
+        let net_config = if self.network_mode != NetworkMode::Disabled {
+            Some(create_microvm_network_config(
+                &instance_id,
+                slot,
+                self.network_mode,
+            ))
+        } else {
+            None
+        };
 
-        let vm_builder = VmBuilder::new(&socket_path)
+        // 6. Configure Boot Source, Drives, Machine Limits, and Network via SDK
+        let base_boot = if let Some(ref net) = net_config {
+            format!(
+                "console=ttyS0 reboot=k panic=1 pci=off init=/init {}",
+                net.to_kernel_ip_boot_arg()
+            )
+        } else {
+            "console=ttyS0 reboot=k panic=1 pci=off init=/init".to_string()
+        };
+
+        let boot_args = format_kernel_boot_args(&base_boot, &env_vars);
+
+        let mut vm_builder = VmBuilder::new(&socket_path)
             .boot_source(BootSource {
                 kernel_image_path: self.kernel_path.to_string_lossy().to_string(),
                 boot_args: Some(boot_args),
@@ -288,7 +331,23 @@ impl AppRuntime for FirecrackerRuntime {
                 socket: None,
             });
 
-        // 6. Boot the MicroVM instance
+        // 7. Attach Network Interface & Guard if applicable
+        let mut tap_guard = None;
+        if let Some(ref net) = net_config {
+            if net.mode == NetworkMode::KernelTap {
+                tap_guard = Some(TapDeviceGuard::create(&net.host_dev_name, &net.host_ip)?);
+            }
+
+            vm_builder = vm_builder.network_interface(NetworkInterface {
+                iface_id: net.iface_id.clone(),
+                host_dev_name: net.host_dev_name.clone(),
+                guest_mac: Some(net.guest_mac.clone()),
+                rx_rate_limiter: None,
+                tx_rate_limiter: None,
+            });
+        }
+
+        // 8. Boot the MicroVM instance
         vm_builder.start().await.map_err(|e| {
             AppError(format!(
                 "Failed to configure and boot Firecracker microVM: {}",
@@ -311,6 +370,8 @@ impl AppRuntime for FirecrackerRuntime {
                 socket_path,
                 child_process: Some(child),
                 assigned_port: guest_port,
+                network_config: net_config,
+                tap_guard,
             },
         );
 

@@ -34,8 +34,8 @@ To achieve the highest degree of security, predictability, and simplicity, we by
 - [x] **Phase 0: Runtime Decoupling & The Mock-First Strategy** *(Completed)*
 - [x] **Phase A: Image Building & Transmogrification (Rootless Ext4)** *(Completed)*
 - [x] **Phase B: Process & VM Lifecycle Management (Firecracker REST Daemon)** *(Completed)*
-- [ ] **Phase C: Host & Guest Networking (slirp4netns / Kernel TAP)** *(Next)*
-- [ ] **Phase D: Proxy & Scaling Integration (Axum & Reaper)** *(Pending)*
+- [x] **Phase C: Host & Guest Networking (slirp4netns / Kernel TAP)** *(Completed)*
+- [ ] **Phase D: Proxy & Scaling Integration (Axum & Reaper)** *(Next)*
 
 ---
 
@@ -96,26 +96,14 @@ Integrated `firecracker-client` (`fc-sdk` & `fc-api`) with full lifecycle manage
 
 ---
 
-### [ ] Phase C: Host & Guest Networking (Safe & Configurable)
-**Status: PENDING**
-To avoid messing up local developer machine networking, the network setup is split into two modes:
-
-#### 1. Local Development Mode (Sandbox): `slirp4netns`
-* **How it works:** Uses `slirp4netns` to emulate a full TCP/IP stack in **user-space**.
-* **Safety:** Requires **zero root privileges** (no `sudo` needed) and creates **zero physical TAP interfaces** on the developer's laptop, making it 100% impossible to disrupt host network routing.
-
-#### 2. Production Mode (Bare-Metal): Kernel TAP & Targeted IP Routing
-* **How it works:** Programmatically provisions host-level TAP devices bridged securely:
-  ```bash
-  ip tuntap add tap-<app_id> mode tap
-  ip addr add 172.19.<subnet>.1/30 dev tap-<app_id>
-  ip link set tap-<app_id> up
-  ```
-* **Firewall Safety:** Rather than flushing iptables globally, the orchestrator appends exact targeted NAT rules:
-  ```bash
-  iptables -t nat -A POSTROUTING -s 172.19.<subnet>.0/30 -o eth0 -j MASQUERADE
-  ```
-* **Cleanup Guard:** A Rust `Drop` implementation ensures that whenever a VM process dies or is scaled down, its associated `tap` device is programmatically deleted (`ip link delete tap-<app_id>`), preventing interface clutter.
+### [x] Phase C: Host & Guest Networking (Safe & Configurable)
+**Status: COMPLETED**
+Implemented in `src/runtime/network.rs` with dual-mode isolation support:
+1. **Deterministic MAC Address Generator:** Pure function hashing VM instance IDs into valid locally administered unicast MACs (`06:xx:xx:xx:xx:xx`).
+2. **Dedicated `/30` Point-to-Point Subnets:** Pure subnet allocation function calculating Host Gateway IP and Guest IP pairs within `172.19.0.0/16` for up to 16,384 concurrent VMs.
+3. **Linux Kernel TAP Device Guard:** RAII guard (`TapDeviceGuard`) that creates and sets up host TAP interfaces and automatically destroys them on drop.
+4. **Interface Name Enforcement:** Formats and constrains TAP device names to strictly `<= 15` chars (`IFNAMSIZ - 1`).
+5. **Testing Suite:** Added `tests/network_test.rs` validating MAC generation, IP boundary math, kernel boot argument formatting, and interface constraints.
 
 ---
 

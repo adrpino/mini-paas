@@ -3,6 +3,7 @@ use mini_paas::runtime::firecracker::{
     FirecrackerRuntime, find_firecracker_binary, format_kernel_boot_args, is_kvm_available,
     sanitize_disk_name,
 };
+use mini_paas::runtime::network::NetworkMode;
 use std::path::PathBuf;
 use tempfile::tempdir;
 
@@ -38,7 +39,13 @@ fn test_firecracker_runtime_directory_creation() {
     let disks = temp.path().join("disks");
     let sockets = temp.path().join("sockets");
 
-    let runtime = FirecrackerRuntime::with_config(fc_bin, kernel, disks.clone(), sockets.clone());
+    let runtime = FirecrackerRuntime::with_config(
+        fc_bin,
+        kernel,
+        disks.clone(),
+        sockets.clone(),
+        NetworkMode::UserSpaceSlirp,
+    );
     assert!(
         runtime.is_ok(),
         "with_config should succeed and create directories"
@@ -61,7 +68,14 @@ async fn test_firecracker_start_fails_gracefully_when_kvm_missing() {
     let disks = temp.path().join("disks");
     let sockets = temp.path().join("sockets");
 
-    let runtime = FirecrackerRuntime::with_config(fc_bin, kernel, disks, sockets).unwrap();
+    let runtime = FirecrackerRuntime::with_config(
+        fc_bin,
+        kernel,
+        disks,
+        sockets,
+        NetworkMode::UserSpaceSlirp,
+    )
+    .unwrap();
 
     let result = runtime.start_app("my-app", "3000/tcp", 128, vec![]).await;
     assert!(
@@ -108,8 +122,14 @@ async fn test_firecracker_lifecycle_when_kvm_available() {
     let disks = temp.path().join("disks");
     let sockets = temp.path().join("sockets");
 
-    let runtime =
-        FirecrackerRuntime::with_config(fc_bin.unwrap(), kernel_path, disks, sockets).unwrap();
+    let runtime = FirecrackerRuntime::with_config(
+        fc_bin.unwrap(),
+        kernel_path,
+        disks,
+        sockets,
+        NetworkMode::KernelTap,
+    )
+    .unwrap();
 
     assert_eq!(runtime.active_vm_count().await, 0);
 }

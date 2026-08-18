@@ -1,4 +1,4 @@
-.PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc lint fmt dev clean vm-up vm-down vm-shell
+.PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc test-net lint fmt dev clean vm-up vm-down vm-shell
 
 # Default target
 help:
@@ -11,6 +11,7 @@ help:
 	@echo "  make test-mock   - Run fast in-process mock runtime tests (<100ms)"
 	@echo "  make test-disk   - Run rootless ext4 transmogrifier tests"
 	@echo "  make test-fc     - Run Firecracker lifecycle tests"
+	@echo "  make test-net    - Run microVM networking and IP allocation tests"
 	@echo "  make vm-up       - Start local Linux VM with nested KVM (Apple Silicon / Lima)"
 	@echo "  make vm-down     - Stop local Lima development VM"
 	@echo "  make vm-shell    - Open shell inside local Lima development VM"
@@ -53,6 +54,9 @@ test-disk:
 
 test-fc:
 	cargo test --test firecracker_lifecycle_test -- --nocapture
+
+test-net:
+	cargo test --test network_test -- --nocapture
 
 lint:
 	cargo fmt --check

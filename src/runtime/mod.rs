@@ -1,6 +1,7 @@
 pub mod docker;
 pub mod firecracker;
 pub mod mock;
+pub mod network;
 
 use async_trait::async_trait;
 
