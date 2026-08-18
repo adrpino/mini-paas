@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard - Mini-PaaS{% endblock %}
+
+{% block content %}
+<style>
+    .header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 2rem;
+    }
+    
+    .table-container {
+        overflow-x: auto;
+    }
+
+    table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: left;
+    }
+
+    th, td {
+        padding: 1rem;
+        border-bottom: 1px solid var(--border);
+    }
+
+    th {
+        font-weight: 600;
+        color: var(--text-muted);
+        text-transform: uppercase;
+        font-size: 0.75rem;
+        letter-spacing: 0.05em;
+        background-color: #f8fafc;
+    }
+
+    tr:last-child td {
+        border-bottom: none;
+    }
+
+    .status-badge {
+        display: inline-block;
+        padding: 0.25rem 0.75rem;
+        border-radius: 9999px;
+        font-size: 0.75rem;
+        font-weight: 600;
+    }
+
+    .status-running {
+        background-color: #c6f6d5;
+        color: #22543d;
+    }
+
+    .status-sleeping {
+        background-color: #edf2f7;
+        color: #4a5568;
+    }
+
+    .actions {
+        display: flex;
+        gap: 0.5rem;
+    }
+</style>
+
+<div class="header" style="margin-bottom: 30px; border-bottom: 1px solid var(--border); padding-bottom: 15px;">
+    <div style="display: flex; gap: 2rem; align-items: baseline;">
+        <h1 style="margin: 0; font-size: 1.75rem;">Deployments</h1>
+        <nav style="display: flex; gap: 1.5rem;">
+            <a href="/panel" style="color: var(--primary); font-weight: 600; text-decoration: none; border-bottom: 2px solid var(--primary); padding-bottom: 4px;">Dashboard</a>
+            <a href="/panel/api-keys" style="color: var(--text-muted); font-weight: 500; text-decoration: none; padding-bottom: 4px;">API Keys</a>
+        </nav>
+    </div>
+    <form method="POST" action="/panel/logout" style="margin: 0;">
+        <button type="submit" class="btn" style="background-color: var(--text-muted); color: white; border: none;">Logout</button>
+    </form>
+</div>
+
+<div class="card" style="margin-bottom: 2rem;">
+    <h3 style="margin-top: 0;">Register New App</h3>
+    <p style="color: var(--text-muted); font-size: 0.875rem;">Pre-register a subdomain so you can add secrets (env vars) before your first CLI deploy.</p>
+    
+    <form method="POST" action="/panel/deployments">
+        <div style="display: flex; gap: 1rem; align-items: flex-end;">
+            <div style="flex: 1;">
+                <label for="subdomain" style="display: block; margin-bottom: 0.5rem; font-size: 0.875rem; font-weight: 500;">Subdomain</label>
+                <input type="text" id="subdomain" name="subdomain" placeholder="e.g. my-awesome-api.localhost" required style="width: 100%; padding: 0.5rem; border: 1px solid var(--border); border-radius: 6px; box-sizing: border-box;">
+            </div>
+            <button type="submit" class="btn btn-primary">Create App</button>
+        </div>
+    </form>
+</div>
+
+<div class="card table-container">
+    <table>
+        <thead>
+            <tr>
+                <th>Subdomain</th>
+                <th>Status</th>
+                <th>Container ID</th>
+                <th>RAM Limit</th>
+                <th>Last Accessed</th>
+                <th>Actions</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for dep in deployments %}
+                {% include "deployment_row.html" %}
+            {% else %}
+            <tr>
+                <td colspan="6" style="text-align: center; padding: 3rem; color: var(--text-muted);">
+                    No deployments found. Deploy an app to see it here.
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}

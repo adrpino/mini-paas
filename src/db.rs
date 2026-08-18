@@ -1,0 +1,234 @@
+use crate::error::AppError;
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHasher, SaltString, rand_core::OsRng},
+};
+use sqlx::PgPool;
+use time::OffsetDateTime;
+
+pub async fn run_migrations(pool: &PgPool) -> Result<(), AppError> {
+    println!("🔄 Running database migrations...");
+    sqlx::migrate!()
+        .run(pool)
+        .await
+        .map_err(|e| AppError(format!("Migration failed: {}", e)))?;
+    println!("✅ Migrations complete.");
+    Ok(())
+}
+
+pub async fn seed_admin(pool: &PgPool) -> Result<(), AppError> {
+    let admin_email =
+        std::env::var("ADMIN_EMAIL").unwrap_or_else(|_| "admin@example.com".to_string());
+    let admin_password = std::env::var("ADMIN_PASSWORD").unwrap_or_else(|_| "admin".to_string());
+
+    let salt = SaltString::generate(&mut OsRng);
+    let argon2 = Argon2::default();
+    let password_hash = argon2
+        .hash_password(admin_password.as_bytes(), &salt)
+        .map_err(|e| AppError(format!("Hashing error: {}", e)))?
+        .to_string();
+
+    let admin_id = uuid::Uuid::new_v4();
+
+    sqlx::query(
+        r#"
+        INSERT INTO users (id, email, password_hash, is_admin)
+        VALUES ($1, $2, $3, TRUE)
+        ON CONFLICT (email) DO UPDATE 
+        SET password_hash = EXCLUDED.password_hash;
+        "#,
+    )
+    .bind(admin_id)
+    .bind(&admin_email)
+    .bind(&password_hash)
+    .execute(pool)
+    .await
+    .map_err(|e| AppError(e.to_string()))?;
+
+    println!("👤 Admin user ensured: {}", admin_email);
+    Ok(())
+}
+
+#[allow(dead_code)]
+#[derive(Debug, sqlx::FromRow)]
+pub struct Deployment {
+    pub id: String,
+    pub user_id: Option<uuid::Uuid>,
+    pub subdomain: String,
+    pub image_name: String,
+    pub status: String,
+    pub container_id: Option<String>,
+    pub internal_port: Option<i32>,
+    pub memory_limit_mb: Option<i32>,
+    pub scale_to_zero: Option<bool>,
+    pub last_accessed_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct User {
+    pub id: uuid::Uuid,
+    pub password_hash: String,
+}
+
+pub async fn get_user_by_email(pool: &PgPool, email: &str) -> Result<Option<User>, sqlx::Error> {
+    sqlx::query_as::<_, User>("SELECT id, password_hash FROM users WHERE email = $1")
+        .bind(email)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn get_all_deployments(pool: &PgPool) -> Result<Vec<Deployment>, sqlx::Error> {
+    sqlx::query_as::<_, Deployment>("SELECT * FROM deployments ORDER BY subdomain ASC")
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn get_deployment_by_id(pool: &PgPool, id: &str) -> Result<Deployment, sqlx::Error> {
+    sqlx::query_as::<_, Deployment>("SELECT * FROM deployments WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn get_container_id(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
+    // Need to define a small throwaway struct or use query_scalar for single columns
+    let record: Option<String> =
+        sqlx::query_scalar("SELECT container_id FROM deployments WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+
+    Ok(record)
+}
+
+pub async fn set_deployment_sleeping(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE deployments SET status = 'SLEEPING', container_id = NULL, internal_port = NULL WHERE id = $1"
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_deployment(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM deployments WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn create_stub_deployment(
+    pool: &PgPool,
+    user_id: uuid::Uuid,
+    subdomain: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO deployments (id, user_id, subdomain, image_name, status) VALUES ($1, $2, $3, 'none', 'PENDING')"
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(user_id)
+    .bind(subdomain)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct ApiKeyRow {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub created_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct EnvVarRow {
+    pub id: uuid::Uuid,
+    pub key_name: String,
+}
+
+// --- API Keys ---
+
+pub async fn get_api_keys(
+    pool: &PgPool,
+    user_id: uuid::Uuid,
+) -> Result<Vec<ApiKeyRow>, sqlx::Error> {
+    sqlx::query_as::<_, ApiKeyRow>(
+        "SELECT id, name, created_at FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn create_api_key(
+    pool: &PgPool,
+    user_id: uuid::Uuid,
+    name: &str,
+    key_hash: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO api_keys (id, user_id, key_hash, name) VALUES ($1, $2, $3, $4)")
+        .bind(uuid::Uuid::new_v4())
+        .bind(user_id)
+        .bind(key_hash)
+        .bind(name)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_api_key(
+    pool: &PgPool,
+    id: uuid::Uuid,
+    user_id: uuid::Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM api_keys WHERE id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+// --- Secrets ---
+
+pub async fn get_env_vars(
+    pool: &PgPool,
+    deployment_id: &str,
+) -> Result<Vec<EnvVarRow>, sqlx::Error> {
+    sqlx::query_as::<_, EnvVarRow>(
+        "SELECT id, key_name FROM environment_variables WHERE deployment_id = $1 ORDER BY key_name ASC"
+    )
+    .bind(deployment_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn add_env_var(
+    pool: &PgPool,
+    deployment_id: &str,
+    key_name: &str,
+    encrypted_value: &[u8],
+    nonce: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO environment_variables (id, deployment_id, key_name, encrypted_value, nonce) VALUES ($1, $2, $3, $4, $5)"
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(deployment_id)
+    .bind(key_name)
+    .bind(encrypted_value)
+    .bind(nonce)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_env_var(pool: &PgPool, id: uuid::Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM environment_variables WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

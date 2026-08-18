@@ -1,0 +1,19 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:18-alpine
+    container_name: paas-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: paas_admin
+      POSTGRES_PASSWORD: supersecretpassword
+      POSTGRES_DB: paas_state
+      PGDATA: /var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    volumes:
+      - paas-db-data:/var/lib/postgresql
+
+volumes:
+  paas-db-data:

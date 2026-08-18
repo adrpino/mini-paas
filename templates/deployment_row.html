@@ -1,0 +1,39 @@
+<tr id="deployment-{{ dep.id }}">
+    <td style="font-weight: 500;">{{ dep.subdomain }}</td>
+    <td>
+        {% if dep.status == "RUNNING" %}
+            <span class="status-badge status-running">RUNNING</span>
+        {% else if dep.status == "PENDING" %}
+            <span class="status-badge" style="background-color: #e2e8f0; color: #4a5568;">PENDING PUSH</span>
+        {% else %}
+            <span class="status-badge status-sleeping">SLEEPING</span>
+        {% endif %}
+    </td>
+    <td style="font-family: monospace; color: var(--text-muted);">
+        {% if let Some(cid) = dep.container_id %}
+            {{ cid|truncate(12) }}
+        {% else %}
+            -
+        {% endif %}
+    </td>
+    <td>{{ dep.memory_limit_mb.unwrap_or(128) }} MB</td>
+    <td style="font-size: 0.875rem; color: var(--text-muted);">
+        {% if let Some(dt) = dep.last_accessed_at %}
+            {{ dt.format(time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]")).unwrap() }}
+        {% else %}
+            Never
+        {% endif %}
+    </td>
+    <td class="actions">
+        <a href="/panel/deployments/{{ dep.id }}/secrets" class="btn" style="background-color: white; border: 1px solid var(--border); text-decoration: none; color: var(--text-main);">Secrets</a>
+        {% if dep.status == "RUNNING" %}
+        <form hx-post="/panel/deployments/{{ dep.id }}/stop" hx-target="#deployment-{{ dep.id }}" hx-swap="outerHTML">
+            <button type="submit" class="btn" style="background-color: #edf2f7; border: 1px solid var(--border);">Sleep</button>
+        </form>
+        {% endif %}
+        
+        <form hx-post="/panel/deployments/{{ dep.id }}/delete" hx-target="#deployment-{{ dep.id }}" hx-swap="delete" hx-confirm="Are you sure you want to completely delete this deployment?">
+            <button type="submit" class="btn btn-danger">Delete</button>
+        </form>
+    </td>
+</tr>

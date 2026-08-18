@@ -1,0 +1,9 @@
+{
+  "name": "test-node-app",
+  "version": "1.0.0",
+  "description": "A basic Node.js app for Nixpacks build testing",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  }
+}

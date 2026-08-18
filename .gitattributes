@@ -1,0 +1,2 @@
+# Exclude test fixtures from GitHub language statistics
+tests/fixtures/** linguist-vendored=true

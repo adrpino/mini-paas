@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+
+{% block title %}API Keys - Mini-PaaS{% endblock %}
+
+{% block content %}
+<style>
+    .header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 2rem;
+    }
+    
+    .table-container {
+        overflow-x: auto;
+    }
+
+    table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: left;
+    }
+
+    th, td {
+        padding: 1rem;
+        border-bottom: 1px solid var(--border);
+    }
+
+    th {
+        font-weight: 600;
+        color: var(--text-muted);
+        text-transform: uppercase;
+        font-size: 0.75rem;
+        letter-spacing: 0.05em;
+        background-color: #f8fafc;
+    }
+
+    tr:last-child td {
+        border-bottom: none;
+    }
+
+    .form-row {
+        display: flex;
+        gap: 1rem;
+        margin-bottom: 2rem;
+        align-items: flex-end;
+    }
+    
+    .form-group {
+        flex: 1;
+    }
+    
+    .form-group label {
+        display: block;
+        margin-bottom: 0.5rem;
+        font-size: 0.875rem;
+        font-weight: 500;
+    }
+    
+    .form-control {
+        width: 100%;
+        padding: 0.5rem;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        box-sizing: border-box;
+    }
+</style>
+
+<div class="header" style="margin-bottom: 30px; border-bottom: 1px solid var(--border); padding-bottom: 15px;">
+    <div style="display: flex; gap: 2rem; align-items: baseline;">
+        <h1 style="margin: 0; font-size: 1.75rem;">Deployments</h1>
+        <nav style="display: flex; gap: 1.5rem;">
+            <a href="/panel" style="color: var(--text-muted); font-weight: 500; text-decoration: none; padding-bottom: 4px;">Dashboard</a>
+            <a href="/panel/api-keys" style="color: var(--primary); font-weight: 600; text-decoration: none; border-bottom: 2px solid var(--primary); padding-bottom: 4px;">API Keys</a>
+        </nav>
+    </div>
+    <form method="POST" action="/panel/logout" style="margin: 0;">
+        <button type="submit" class="btn" style="background-color: var(--text-muted); color: white; border: none;">Logout</button>
+    </form>
+</div>
+
+<div class="card" style="margin-bottom: 2rem;">
+    <h3 style="margin-top: 0;">Generate New Key</h3>
+    <p style="color: var(--text-muted); font-size: 0.875rem;">Generate an API key to authenticate CLI deployments. The plain-text key will only be shown once.</p>
+    
+    {% if let Some(key) = newly_generated_key %}
+    <div class="alert" style="background-color: #f0fff4; border-color: #9ae6b4; color: #22543d; padding: 1.5rem;">
+        <strong>Success!</strong> Copy this API key now. You will not be able to see it again.
+        <div style="background-color: white; padding: 1rem; margin-top: 1rem; font-family: monospace; font-size: 1.25rem; border-radius: 4px; border: 1px solid #cbd5e0;">
+            {{ key }}
+        </div>
+    </div>
+    {% endif %}
+
+    <form method="POST" action="/panel/api-keys">
+        <div class="form-row">
+            <div class="form-group">
+                <label for="name">Key Name</label>
+                <input type="text" id="name" name="name" class="form-control" placeholder="e.g. GitHub Actions" required>
+            </div>
+            <button type="submit" class="btn btn-primary">Generate</button>
+        </div>
+    </form>
+</div>
+
+<div class="card table-container">
+    <table>
+        <thead>
+            <tr>
+                <th>Name</th>
+                <th>Created At</th>
+                <th>Actions</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for key in api_keys %}
+            <tr>
+                <td style="font-weight: 500;">{{ key.name }}</td>
+                <td style="font-size: 0.875rem; color: var(--text-muted);">
+                    {% if let Some(dt) = key.created_at %}
+                        {{ dt.format(time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]")).unwrap() }}
+                    {% endif %}
+                </td>
+                <td>
+                    <form method="POST" action="/panel/api-keys/{{ key.id }}/delete" onsubmit="return confirm('Are you sure you want to revoke this key?');">
+                        <button type="submit" class="btn btn-danger">Revoke</button>
+                    </form>
+                </td>
+            </tr>
+            {% else %}
+            <tr>
+                <td colspan="3" style="text-align: center; padding: 3rem; color: var(--text-muted);">
+                    No API keys found.
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}
