@@ -74,17 +74,93 @@ mod tests {
 
     #[test]
     fn test_encryption_roundtrip() {
-        // A 32-byte key is required for ChaCha20
         let key = SecretString::from("01234567890123456789012345678901".to_string());
         let original_secret = "my_super_secret_database_password";
 
         let (ciphertext, nonce) = encrypt_secret(&key, original_secret).unwrap();
-
-        // Ensure it's actually encrypted
         assert_ne!(ciphertext, original_secret.as_bytes());
 
         let decrypted = decrypt_secret(&key, &ciphertext, &nonce).unwrap();
         assert_eq!(decrypted.expose_secret(), original_secret);
+    }
+
+    #[test]
+    fn test_empty_secret_roundtrip() {
+        let key = SecretString::from("01234567890123456789012345678901".to_string());
+        let empty_secret = "";
+
+        let (ciphertext, nonce) = encrypt_secret(&key, empty_secret).unwrap();
+        let decrypted = decrypt_secret(&key, &ciphertext, &nonce).unwrap();
+        assert_eq!(decrypted.expose_secret(), empty_secret);
+    }
+
+    #[test]
+    fn test_unicode_and_special_chars_secret_roundtrip() {
+        let key = SecretString::from("01234567890123456789012345678901".to_string());
+        let special_secret = "🔑 Passwórd with spaces, symbols #$%^&*() and emoji: 🚀 ñoño!";
+
+        let (ciphertext, nonce) = encrypt_secret(&key, special_secret).unwrap();
+        let decrypted = decrypt_secret(&key, &ciphertext, &nonce).unwrap();
+        assert_eq!(decrypted.expose_secret(), special_secret);
+    }
+
+    #[test]
+    fn test_large_secret_payload_roundtrip() {
+        let key = SecretString::from("01234567890123456789012345678901".to_string());
+        let large_secret = "A".repeat(100_000); // 100 KB secret
+
+        let (ciphertext, nonce) = encrypt_secret(&key, &large_secret).unwrap();
+        let decrypted = decrypt_secret(&key, &ciphertext, &nonce).unwrap();
+        assert_eq!(decrypted.expose_secret(), large_secret);
+    }
+
+    #[test]
+    fn test_invalid_key_length_rejected() {
+        let short_key = SecretString::from("too_short_key".to_string());
+        let res1 = encrypt_secret(&short_key, "secret");
+        assert!(res1.is_err(), "Short key should fail encryption");
+
+        let long_key =
+            SecretString::from("this_key_is_way_too_long_and_should_definitely_fail".to_string());
+        let res2 = encrypt_secret(&long_key, "secret");
+        assert!(res2.is_err(), "Long key should fail encryption");
+
+        let res3 = decrypt_secret(&short_key, b"cipher", &[0u8; 12]);
+        assert!(res3.is_err(), "Short key should fail decryption");
+    }
+
+    #[test]
+    fn test_tampered_ciphertext_fails_decryption() {
+        let key = SecretString::from("01234567890123456789012345678901".to_string());
+        let (mut ciphertext, nonce) = encrypt_secret(&key, "authentic_data").unwrap();
+
+        // Corrupt a single byte in ciphertext
+        if !ciphertext.is_empty() {
+            ciphertext[0] ^= 0xFF;
+        }
+
+        let res = decrypt_secret(&key, &ciphertext, &nonce);
+        assert!(
+            res.is_err(),
+            "Decryption must fail when ciphertext is tampered with"
+        );
+    }
+
+    #[test]
+    fn test_tampered_nonce_fails_decryption() {
+        let key = SecretString::from("01234567890123456789012345678901".to_string());
+        let (ciphertext, mut nonce) = encrypt_secret(&key, "authentic_data").unwrap();
+
+        // Corrupt a single byte in nonce
+        if !nonce.is_empty() {
+            nonce[0] ^= 0xFF;
+        }
+
+        let res = decrypt_secret(&key, &ciphertext, &nonce);
+        assert!(
+            res.is_err(),
+            "Decryption must fail when nonce is tampered with"
+        );
     }
 
     #[test]

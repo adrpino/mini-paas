@@ -1,24 +1,26 @@
-.PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc test-net lint fmt dev clean vm-up vm-down vm-shell
+.PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc test-net test-proxy lint fmt dev clean vm-up vm-down vm-shell vm-provision
 
 # Default target
 help:
 	@echo "Mini-PaaS Development & Testing Automation"
 	@echo "=========================================="
-	@echo "  make up          - Start PostgreSQL database container in background"
-	@echo "  make down        - Stop PostgreSQL database container"
-	@echo "  make db-reset    - Wipe DB volume and restart a fresh instance"
-	@echo "  make test        - Run entire unit, integration, and transmogrifier test suite"
-	@echo "  make test-mock   - Run fast in-process mock runtime tests (<100ms)"
-	@echo "  make test-disk   - Run rootless ext4 transmogrifier tests"
-	@echo "  make test-fc     - Run Firecracker lifecycle tests"
-	@echo "  make test-net    - Run microVM networking and IP allocation tests"
-	@echo "  make vm-up       - Start local Linux VM with nested KVM (Apple Silicon / Lima)"
-	@echo "  make vm-down     - Stop local Lima development VM"
-	@echo "  make vm-shell    - Open shell inside local Lima development VM"
-	@echo "  make lint        - Run cargo fmt check and clippy with -D warnings"
-	@echo "  make fmt         - Format all Rust code"
-	@echo "  make dev         - Run the mini-paas server locally"
-	@echo "  make clean       - Clean target/ artifacts and temporary disk files"
+	@echo "  make up           - Start PostgreSQL database container in background"
+	@echo "  make down         - Stop PostgreSQL database container"
+	@echo "  make db-reset     - Wipe DB volume and restart a fresh instance"
+	@echo "  make test         - Run entire unit, integration, and transmogrifier test suite"
+	@echo "  make test-mock    - Run fast in-process mock runtime tests (<100ms)"
+	@echo "  make test-disk    - Run rootless ext4 transmogrifier tests"
+	@echo "  make test-fc      - Run Firecracker lifecycle tests"
+	@echo "  make test-net     - Run microVM networking and IP allocation tests"
+	@echo "  make test-proxy   - Run proxy cold-start and reaper lifecycle tests"
+	@echo "  make vm-provision - Automatically provision Lima VM with kernel, Firecracker & KVM"
+	@echo "  make vm-up        - Start local Linux VM with nested KVM (Apple Silicon / Lima)"
+	@echo "  make vm-down      - Stop local Lima development VM"
+	@echo "  make vm-shell     - Open shell inside local Lima development VM"
+	@echo "  make lint         - Run cargo fmt check and clippy with -D warnings"
+	@echo "  make fmt          - Format all Rust code"
+	@echo "  make dev          - Run the mini-paas server locally"
+	@echo "  make clean        - Clean target/ artifacts and temporary disk files"
 
 up: db-up
 down: db-down
@@ -34,6 +36,9 @@ db-reset:
 	docker compose up -d db
 
 # Apple Silicon Lima VM with hardware nested KVM
+vm-provision:
+	./scripts/setup_lima.sh
+
 vm-up:
 	limactl start --name=fc-dev --vm-type=vz --nested-virt=true template://ubuntu || true
 
@@ -57,6 +62,9 @@ test-fc:
 
 test-net:
 	cargo test --test network_test -- --nocapture
+
+test-proxy:
+	cargo test --test proxy_firecracker_test -- --nocapture
 
 lint:
 	cargo fmt --check

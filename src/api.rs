@@ -16,7 +16,9 @@ use crate::build::build_image;
 use crate::crypto::{encode_hex, encrypt_secret};
 use crate::db::create_stub_deployment;
 use crate::error::AppError;
+use crate::runtime::firecracker::sanitize_disk_name;
 use crate::state::AppState;
+use crate::transmogrifier::transmogrify_docker_image;
 
 pub struct ApiUser {
     pub user_id: Uuid,
@@ -133,7 +135,28 @@ pub async fn deploy_handler(
 
     build_result?; // Bubble up build error if Nixpacks failed
 
-    // 4. Update Database
+    // 4. Generate rootless ext4 microVM disk from the built image
+    let disks_dir = std::env::var("FIRECRACKER_DISKS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("mini-paas").join("disks"));
+
+    let disk_file_name = format!("{}.ext4", sanitize_disk_name(&image_name));
+    let target_disk_path = disks_dir.join(disk_file_name);
+
+    if let Err(e) = transmogrify_docker_image(&image_name, &target_disk_path).await {
+        println!(
+            "⚠️ [API] Notice: could not generate ext4 disk for {}: {}",
+            image_name, e
+        );
+    } else {
+        println!(
+            "📦 [API] Transmogrified {} into ext4 microVM disk at {}",
+            image_name,
+            target_disk_path.display()
+        );
+    }
+
+    // 5. Update Database
     // Check if a deployment already exists for this subdomain
     let existing =
         sqlx::query("SELECT container_id, user_id FROM deployments WHERE subdomain = $1")

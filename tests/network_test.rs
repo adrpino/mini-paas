@@ -105,3 +105,43 @@ fn test_disabled_network_mode() {
     let config = create_microvm_network_config("offline-job", 0, NetworkMode::Disabled);
     assert_eq!(config.mode, NetworkMode::Disabled);
 }
+
+#[test]
+fn test_mac_uniqueness_across_1000_different_instances() {
+    use std::collections::HashSet;
+    let mut mac_set = HashSet::new();
+
+    for i in 0..1000 {
+        let mac = generate_deterministic_mac(&format!("instance-seed-{}", i));
+        assert!(mac_set.insert(mac), "MAC collision detected at index {}", i);
+    }
+}
+
+#[test]
+fn test_subnet_allocation_never_produces_duplicate_host_guest_ips() {
+    use std::collections::HashSet;
+    let mut ip_set = HashSet::new();
+
+    for slot in 0..256 {
+        let (host, guest, _) = allocate_subnet_pair(slot);
+        assert_ne!(
+            host, guest,
+            "Host and guest IP must not be identical in slot {}",
+            slot
+        );
+        assert!(ip_set.insert(host), "Host IP duplicate in slot {}", slot);
+        assert!(ip_set.insert(guest), "Guest IP duplicate in slot {}", slot);
+    }
+}
+
+#[test]
+fn test_subnet_allocation_rollover_above_16384() {
+    let (h0, g0, _) = allocate_subnet_pair(0);
+    let (h_overflow, g_overflow, _) = allocate_subnet_pair(16384);
+
+    assert_eq!(
+        h0, h_overflow,
+        "Slot 16384 should safely roll over to slot 0"
+    );
+    assert_eq!(g0, g_overflow);
+}

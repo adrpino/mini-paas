@@ -130,3 +130,82 @@ impl AppRuntime for LocalMockRuntime {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::Client;
+
+    #[tokio::test]
+    async fn test_mock_multiple_concurrent_instances() {
+        let runtime = LocalMockRuntime::new();
+        let client = Client::new();
+
+        let (id1, port1) = runtime
+            .start_app("img1", "3000", 128, vec![])
+            .await
+            .unwrap();
+        let (id2, port2) = runtime
+            .start_app("img2", "3000", 128, vec![])
+            .await
+            .unwrap();
+
+        assert_ne!(
+            port1, port2,
+            "Different instances must receive distinct ports"
+        );
+        assert_eq!(runtime.active_instances_count().await, 2);
+
+        let res1 = client
+            .get(format!("http://127.0.0.1:{}", port1))
+            .send()
+            .await
+            .unwrap();
+        let res2 = client
+            .get(format!("http://127.0.0.1:{}", port2))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(res1.status(), reqwest::StatusCode::OK);
+        assert_eq!(res2.status(), reqwest::StatusCode::OK);
+
+        runtime.stop_app(&id1).await.unwrap();
+        assert_eq!(runtime.active_instances_count().await, 1);
+        assert!(!runtime.is_running(&id1).await);
+        assert!(runtime.is_running(&id2).await);
+
+        runtime.stop_app(&id2).await.unwrap();
+        assert_eq!(runtime.active_instances_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn test_mock_stop_unknown_instance_is_ok() {
+        let runtime = LocalMockRuntime::new();
+        let res = runtime.stop_app("non_existent_id").await;
+        assert!(
+            res.is_ok(),
+            "Stopping an unknown instance should return Ok(()) gracefully"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mock_custom_html_response() {
+        let html = "<h1>Welcome to Mocked Microservice</h1>";
+        let runtime = LocalMockRuntime::with_response(html);
+        let client = Client::new();
+
+        let (id, port) = runtime
+            .start_app("web-app", "80", 64, vec![])
+            .await
+            .unwrap();
+        let res = client
+            .get(format!("http://127.0.0.1:{}", port))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(res.text().await.unwrap(), html);
+        runtime.stop_app(&id).await.unwrap();
+    }
+}

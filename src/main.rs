@@ -9,6 +9,7 @@ mod proxy;
 mod reaper;
 mod runtime;
 mod state;
+mod transmogrifier;
 
 use axum::{
     Router,

@@ -1,6 +1,7 @@
 use axum::{
     body::Body,
     extract::{Request, State},
+    http::StatusCode,
     response::Response,
 };
 use secrecy::ExposeSecret;
@@ -8,60 +9,142 @@ use sqlx::Row;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::crypto;
+use crate::crypto::decrypt_secret;
 use crate::error::AppError;
 use crate::state::AppState;
 
-/// Pings the port via HTTP until it responds, indicating the app inside has fully booted.
-async fn wait_for_http(client: &reqwest::Client, port: u16) -> Result<(), AppError> {
-    let url = format!("http://127.0.0.1:{}", port);
-    let mut attempts = 0;
+/// Pure function: Extracts the clean subdomain hostname from the incoming HTTP Host header.
+/// Strips optional port specifications (e.g., `"my-app.localhost:8080"` -> `"my-app.localhost"`).
+pub fn extract_subdomain(host_header: Option<&str>) -> &str {
+    let raw = host_header.unwrap_or("unknown").trim();
+    raw.split(':').next().unwrap_or(raw)
+}
 
-    while attempts < 50 {
-        // Max 5 seconds (50 * 100ms)
-        // Send a lightweight GET request. We don't care about the status code (even 404 is fine),
-        // we just care that the HTTP transport layer didn't fail.
+/// Pure function: Builds the destination target HTTP URL for proxy forwarding.
+pub fn build_target_url(host_or_ip: &str, port: u16, path_and_query: Option<&str>) -> String {
+    let pq = path_and_query.unwrap_or("");
+    let formatted_pq = if !pq.is_empty() && !pq.starts_with('/') {
+        format!("/{}", pq)
+    } else {
+        pq.to_string()
+    };
+    format!("http://{}:{}{}", host_or_ip, port, formatted_pq)
+}
+
+/// Pings the target host and port via HTTP until it starts responding or reaches timeout.
+pub async fn wait_for_http(
+    client: &reqwest::Client,
+    host: &str,
+    port: u16,
+    max_duration: Duration,
+) -> Result<(), AppError> {
+    let url = format!("http://{}:{}", host, port);
+    let start_time = std::time::Instant::now();
+    let poll_interval = Duration::from_millis(50);
+
+    while start_time.elapsed() < max_duration {
+        // Send a lightweight GET request. Any HTTP status (200, 404, etc.) indicates the server is up.
         if client.get(&url).send().await.is_ok() {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        attempts += 1;
+        tokio::time::sleep(poll_interval).await;
     }
 
     Err(AppError(format!(
-        "Container app at port {} did not start responding to HTTP within 5 seconds",
-        port
+        "Application at {}:{} did not respond to HTTP within {:?}",
+        host, port, max_duration
     )))
+}
+
+/// Helper: Fetches and decrypts environment variables for a deployment from the database.
+async fn fetch_and_decrypt_env_vars(state: &AppState, deployment_id: &str) -> Vec<String> {
+    let mut injected_env_vars = Vec::new();
+    let encrypted_rows = sqlx::query_as::<_, (String, Vec<u8>, Vec<u8>)>(
+        "SELECT key_name, encrypted_value, nonce FROM environment_variables WHERE deployment_id = $1",
+    )
+    .bind(deployment_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    for row in encrypted_rows {
+        if let Ok(secret) = decrypt_secret(&state.master_key, &row.1, &row.2) {
+            injected_env_vars.push(format!("{}={}", row.0, secret.expose_secret()));
+        }
+    }
+
+    injected_env_vars
+}
+
+/// Helper: Performs cold boot for an asleep or unassigned deployment.
+async fn cold_boot_deployment(
+    state: &AppState,
+    deployment_id: &str,
+    image_name: &str,
+    memory_limit_mb: i64,
+) -> Result<u16, AppError> {
+    let injected_env_vars = fetch_and_decrypt_env_vars(state, deployment_id).await;
+
+    // Nixpacks standard default port
+    let target_internal_port = "3000/tcp";
+
+    let (instance_id, assigned_port) = state
+        .runtime
+        .start_app(
+            image_name,
+            target_internal_port,
+            memory_limit_mb,
+            injected_env_vars,
+        )
+        .await?;
+
+    // Probe the newly booted application
+    wait_for_http(
+        &state.http_client,
+        "127.0.0.1",
+        assigned_port,
+        Duration::from_secs(5),
+    )
+    .await?;
+
+    // Update database state to RUNNING
+    sqlx::query(
+        "UPDATE deployments SET status = 'RUNNING', container_id = $1, internal_port = $2, last_accessed_at = CURRENT_TIMESTAMP WHERE id = $3",
+    )
+    .bind(&instance_id)
+    .bind(assigned_port as i32)
+    .bind(deployment_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError(format!("Failed to update deployment state: {}", e)))?;
+
+    println!(
+        "🚀 [ROUTER] Deployment {} awake with instance {} on port {}",
+        deployment_id, instance_id, assigned_port
+    );
+
+    Ok(assigned_port)
 }
 
 pub async fn handle_proxy(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
 ) -> Result<Response<Body>, AppError> {
-    let raw_host = req
-        .headers()
-        .get("Host")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("unknown");
+    let host_header = req.headers().get("Host").and_then(|h| h.to_str().ok());
+    let subdomain = extract_subdomain(host_header);
 
-    // Strip port if present (e.g. "my-app.localhost:8080" -> "my-app.localhost")
-    let host = raw_host.split(':').next().unwrap_or(raw_host);
+    println!("➡️ [ROUTER] Incoming request for subdomain: {}", subdomain);
 
-    println!(
-        "➡️ [ROUTER] Incoming request for host: {} (Raw: {})",
-        host, raw_host
-    );
-
-    // 1. LOOKUP DEPLOYMENT STATE IN POSTGRESQL (Runtime evaluation)
+    // 1. LOOKUP DEPLOYMENT STATE IN POSTGRESQL
     let deployment = sqlx::query(
-        "SELECT id, image_name, status, internal_port, memory_limit_mb FROM deployments WHERE subdomain = $1"
+        "SELECT id, image_name, status, internal_port, memory_limit_mb FROM deployments WHERE subdomain = $1",
     )
-    .bind(host)
+    .bind(subdomain)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| AppError(e.to_string()))?;
 
-    // 2. ORCHESTRATE LIFECYCLE
+    // 2. ORCHESTRATE RUNTIME LIFECYCLE
     let mapped_port = if let Some(record) = deployment {
         let status: String = record.get("status");
         let internal_port: Option<i32> = record.get("internal_port");
@@ -70,138 +153,62 @@ pub async fn handle_proxy(
         let memory_limit_mb: i32 = record.get("memory_limit_mb");
 
         if status == "RUNNING" {
-            if let Some(internal_port) = internal_port {
-                let port = internal_port as u16;
+            if let Some(port) = internal_port {
+                let port = port as u16;
                 println!("⚡ [ROUTER] App is already running on port {}.", port);
 
-                // Background timestamp update for the Reaper
+                // Update timestamp asynchronously for the Reaper
                 let db = state.db.clone();
+                let dep_id = record_id.clone();
                 tokio::spawn(async move {
                     let _ = sqlx::query(
                         "UPDATE deployments SET last_accessed_at = CURRENT_TIMESTAMP WHERE id = $1",
                     )
-                    .bind(record_id)
+                    .bind(dep_id)
                     .execute(&db)
                     .await;
                 });
 
                 port
             } else {
-                // Should not happen if status is RUNNING, but fallback to boot
+                // RUNNING without port: trigger cold-start recovery
                 println!("⚠️ [ROUTER] Status is RUNNING but no internal port found. Rebooting...");
-
-                // Fetch and decrypt secrets
-                let mut injected_env_vars = Vec::new();
-                let encrypted_rows = sqlx::query_as::<_, (String, Vec<u8>, Vec<u8>)>("SELECT key_name, encrypted_value, nonce FROM environment_variables WHERE deployment_id = $1")
-                    .bind(&record_id)
-                    .fetch_all(&state.db).await.unwrap_or_default();
-
-                for row in encrypted_rows {
-                    if let Ok(secret) = crypto::decrypt_secret(&state.master_key, &row.1, &row.2) {
-                        injected_env_vars.push(format!("{}={}", row.0, secret.expose_secret()));
-                    }
-                }
-
-                let target_internal_port = "3000/tcp";
-                let (container_id, port) = state
-                    .runtime
-                    .start_app(
-                        &image_name,
-                        target_internal_port,
-                        memory_limit_mb as i64,
-                        injected_env_vars,
-                    )
-                    .await?;
-                wait_for_http(&state.http_client, port).await?;
-
-                sqlx::query(
-                    "UPDATE deployments SET status = 'RUNNING', container_id = $1, internal_port = $2, last_accessed_at = CURRENT_TIMESTAMP WHERE id = $3"
-                )
-                .bind(container_id.clone())
-                .bind(port as i32)
-                .bind(&record_id)
-                .execute(&state.db).await.map_err(|e| AppError(e.to_string()))?;
-
-                println!(
-                    "🚀 [ROUTER] Container {} awake on port {}",
-                    container_id, port
-                );
-                port
+                cold_boot_deployment(&state, &record_id, &image_name, memory_limit_mb as i64)
+                    .await?
             }
         } else {
-            // SLEEPING
+            // SLEEPING: Trigger cold-start
             println!(
-                "⏳ [ROUTER] App is asleep. Booting container with {}MB RAM...",
+                "⏳ [ROUTER] App is asleep. Cold booting instance with {}MB RAM...",
                 memory_limit_mb
             );
-
-            // Fetch and decrypt secrets
-            let mut injected_env_vars = Vec::new();
-            let encrypted_rows = sqlx::query_as::<_, (String, Vec<u8>, Vec<u8>)>("SELECT key_name, encrypted_value, nonce FROM environment_variables WHERE deployment_id = $1")
-                .bind(&record_id)
-                .fetch_all(&state.db).await.unwrap_or_default();
-
-            for row in encrypted_rows {
-                if let Ok(secret) = crypto::decrypt_secret(&state.master_key, &row.1, &row.2) {
-                    injected_env_vars.push(format!("{}={}", row.0, secret.expose_secret()));
-                }
-            }
-
-            // Nixpacks defaults to port 3000 for user apps
-            let target_internal_port = "3000/tcp";
-
-            let (container_id, port) = state
-                .runtime
-                .start_app(
-                    &image_name,
-                    target_internal_port,
-                    memory_limit_mb as i64,
-                    injected_env_vars,
-                )
-                .await?;
-            wait_for_http(&state.http_client, port).await?;
-
-            sqlx::query(
-                "UPDATE deployments SET status = 'RUNNING', container_id = $1, internal_port = $2, last_accessed_at = CURRENT_TIMESTAMP WHERE id = $3"
-            )
-            .bind(container_id.clone())
-            .bind(port as i32)
-            .bind(&record_id)
-            .execute(&state.db).await.map_err(|e| AppError(e.to_string()))?;
-
-            println!(
-                "🚀 [ROUTER] Container {} awake on port {}",
-                container_id, port
-            );
-            port
+            cold_boot_deployment(&state, &record_id, &image_name, memory_limit_mb as i64).await?
         }
     } else {
-        // NOT FOUND: Return a 404
-        println!("🌱 [ROUTER] Subdomain '{}' not found. Returning 404.", host);
+        // NOT FOUND: Return 404
+        println!(
+            "🌱 [ROUTER] Subdomain '{}' not found. Returning 404.",
+            subdomain
+        );
         return Ok(Response::builder()
-            .status(axum::http::StatusCode::NOT_FOUND)
+            .status(StatusCode::NOT_FOUND)
             .body(Body::from(
                 "404 Not Found: Subdomain not registered in PaaS",
             ))
             .unwrap());
     };
 
-    // 3. FORWARD THE REQUEST
-    let target_url = format!(
-        "http://127.0.0.1:{}{}",
-        mapped_port,
-        req.uri().path_and_query().map(|x| x.as_str()).unwrap_or("")
-    );
+    // 3. FORWARD THE REQUEST TO THE TARGET INSTANCE
+    let path_and_query = req.uri().path_and_query().map(|x| x.as_str());
+    let target_url = build_target_url("127.0.0.1", mapped_port, path_and_query);
 
     let method = req.method().clone();
     let headers = req.headers().clone();
 
-    // Read body (Warning: holding in memory, switch to streams for large files later)
     let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
         .await
         .map_err(|e| AppError(e.to_string()))?;
 
-    // 4. EXECUTE PROXY
     let proxy_res = state
         .http_client
         .request(method, &target_url)
@@ -210,7 +217,7 @@ pub async fn handle_proxy(
         .send()
         .await?;
 
-    // 5. STREAM RESPONSE BACK
+    // 4. STREAM RESPONSE BACK TO CLIENT
     let mut response_builder = Response::builder().status(proxy_res.status());
 
     for (name, value) in proxy_res.headers() {
@@ -221,4 +228,39 @@ pub async fn handle_proxy(
     let body = Body::from_stream(stream);
 
     Ok(response_builder.body(body).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_subdomain_variations() {
+        assert_eq!(
+            extract_subdomain(Some("my-app.localhost:8080")),
+            "my-app.localhost"
+        );
+        assert_eq!(extract_subdomain(Some("api.domain.com")), "api.domain.com");
+        assert_eq!(
+            extract_subdomain(Some("  trimmed.app.com:443  ")),
+            "trimmed.app.com"
+        );
+        assert_eq!(extract_subdomain(None), "unknown");
+    }
+
+    #[test]
+    fn test_build_target_url_variations() {
+        assert_eq!(
+            build_target_url("127.0.0.1", 3000, Some("/api/users?page=1")),
+            "http://127.0.0.1:3000/api/users?page=1"
+        );
+        assert_eq!(
+            build_target_url("172.19.0.2", 8080, Some("health")),
+            "http://172.19.0.2:8080/health"
+        );
+        assert_eq!(
+            build_target_url("127.0.0.1", 4000, None),
+            "http://127.0.0.1:4000"
+        );
+    }
 }

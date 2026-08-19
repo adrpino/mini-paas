@@ -55,31 +55,87 @@ pub fn secure_extract(archive_path: &Path, extract_to: &Path) -> Result<(), AppE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use tempfile::tempdir;
+
+    fn build_tar_zst(entries: Vec<(&str, &[u8])>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let encoder = zstd::stream::Encoder::new(&mut buf, 3).unwrap();
+            let mut tar = tar::Builder::new(encoder);
+
+            for (path, content) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_cksum();
+                tar.append_data(&mut header, path, content).unwrap();
+            }
+
+            let encoder = tar.into_inner().unwrap();
+            encoder.finish().unwrap();
+        }
+        buf
+    }
 
     #[test]
     fn test_secure_extract_success() {
         let dir = tempdir().unwrap();
         let archive_path = dir.path().join("test.tar.zst");
+        let payload = build_tar_zst(vec![
+            ("hello.txt", b"Hello World!"),
+            ("nested/config.json", b"{\"key\":\"val\"}"),
+        ]);
 
-        let file = fs::File::create(&archive_path).unwrap();
-        let encoder = zstd::stream::Encoder::new(file, 3).unwrap();
-        let mut tar = tar::Builder::new(encoder);
-
-        let mut header = tar::Header::new_gnu();
-        header.set_size(12);
-        header.set_cksum();
-        tar.append_data(&mut header, "hello.txt", b"Hello World!".as_ref())
-            .unwrap();
-        let encoder = tar.into_inner().unwrap();
-        encoder.finish().unwrap();
+        let mut file = fs::File::create(&archive_path).unwrap();
+        file.write_all(&payload).unwrap();
 
         let extract_dir = dir.path().join("out");
         fs::create_dir_all(&extract_dir).unwrap();
 
         secure_extract(&archive_path, &extract_dir).unwrap();
 
-        let contents = fs::read_to_string(extract_dir.join("hello.txt")).unwrap();
-        assert_eq!(contents, "Hello World!");
+        assert_eq!(
+            fs::read_to_string(extract_dir.join("hello.txt")).unwrap(),
+            "Hello World!"
+        );
+        assert_eq!(
+            fs::read_to_string(extract_dir.join("nested").join("config.json")).unwrap(),
+            "{\"key\":\"val\"}"
+        );
+    }
+
+    #[test]
+    fn test_secure_extract_corrupted_file_fails() {
+        let dir = tempdir().unwrap();
+        let archive_path = dir.path().join("corrupted.tar.zst");
+        fs::write(&archive_path, b"not a valid zstd stream").unwrap();
+
+        let extract_dir = dir.path().join("out");
+        let result = secure_extract(&archive_path, &extract_dir);
+        assert!(result.is_err(), "Corrupted stream should fail extraction");
+    }
+
+    #[test]
+    fn test_secure_extract_nonexistent_file_fails() {
+        let dir = tempdir().unwrap();
+        let archive_path = dir.path().join("non_existent.tar.zst");
+        let extract_dir = dir.path().join("out");
+
+        let result = secure_extract(&archive_path, &extract_dir);
+        assert!(result.is_err(), "Nonexistent file must fail gracefully");
+    }
+
+    #[test]
+    fn test_secure_extract_empty_archive() {
+        let dir = tempdir().unwrap();
+        let archive_path = dir.path().join("empty.tar.zst");
+        let payload = build_tar_zst(vec![]);
+
+        fs::write(&archive_path, &payload).unwrap();
+        let extract_dir = dir.path().join("out");
+        fs::create_dir_all(&extract_dir).unwrap();
+
+        let result = secure_extract(&archive_path, &extract_dir);
+        assert!(result.is_ok(), "Empty archive should extract with 0 files");
     }
 }

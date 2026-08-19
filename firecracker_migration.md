@@ -35,7 +35,7 @@ To achieve the highest degree of security, predictability, and simplicity, we by
 - [x] **Phase A: Image Building & Transmogrification (Rootless Ext4)** *(Completed)*
 - [x] **Phase B: Process & VM Lifecycle Management (Firecracker REST Daemon)** *(Completed)*
 - [x] **Phase C: Host & Guest Networking (slirp4netns / Kernel TAP)** *(Completed)*
-- [ ] **Phase D: Proxy & Scaling Integration (Axum & Reaper)** *(Next)*
+- [x] **Phase D: Proxy & Scaling Integration (Axum & Reaper)** *(Completed)*
 
 ---
 
@@ -107,10 +107,12 @@ Implemented in `src/runtime/network.rs` with dual-mode isolation support:
 
 ---
 
-### [ ] Phase D: Proxy & Scaling Integration (`src/proxy.rs` & `src/reaper.rs`)
-**Status: PENDING**
-1. **Dynamic Routing:** Instead of routing requests to localhost mapped ports (`127.0.0.1:{random_port}`), the Axum proxy reads the assigned Guest IP (e.g., `172.19.x.2`) from PostgreSQL and proxies traffic directly to `http://172.19.x.2:3000`.
-2. **Reaper (Scale-to-Zero):** To put an idle VM to sleep, the Reaper issues a clean termination signal to the `firecracker` process PID and deletes its associated TAP network interface.
+### [x] Phase D: Proxy & Scaling Integration (`src/proxy.rs` & `src/reaper.rs`)
+**Status: COMPLETED**
+1. **Refactored & Deduplicated Reverse Proxy:** Pure functions `extract_subdomain`, `build_target_url`, and robust health prober `wait_for_http` with timeout parameters.
+2. **Deterministic Cold Boot Helper:** Single unified `cold_boot_deployment` function for boot synchronization, secret injection, and database state transitions.
+3. **Pure Reaper Sweeper:** Extracted `reap_idle_deployments` to test idle sweeps and state changes deterministically without sleeping.
+4. **Comprehensive Integration Suite:** Added `tests/proxy_firecracker_test.rs` validating the complete Cold Start $\rightarrow$ Proxying $\rightarrow$ Reaper Sweep $\rightarrow$ Re-wake loop.
 
 ---
 
