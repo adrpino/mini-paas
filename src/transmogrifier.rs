@@ -197,9 +197,9 @@ pub fn transmogrify_directory(source_dir: &Path, output_disk: &Path) -> Result<u
     Ok(disk_size_mb)
 }
 
-/// Deletes an extracted image. Images can contain read-only directories (e.g. `/nix/store`), whose
+/// Deletes extracted files. Images and uploads can contain read-only directories (e.g. `/nix/store`), whose
 /// contents cannot be deleted until they are made writable.
-fn remove_extracted_files(dir: &Path) {
+pub fn remove_extracted_files(dir: &Path) {
     let _ = Command::new("chmod").args(["-R", "u+w"]).arg(dir).output();
     if let Err(e) = fs::remove_dir_all(dir) {
         println!(

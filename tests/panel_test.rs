@@ -1,9 +1,10 @@
 mod common;
 
 use common::{TestApp, TestUser};
+use mini_paas::db::delete_expired_sessions;
 use mini_paas::runtime::{AppRuntime, mock::LocalMockRuntime};
 use reqwest::StatusCode;
-use sqlx::query_scalar;
+use sqlx::{query, query_scalar};
 
 const HOST: &str = "panel-app.localhost";
 
@@ -125,6 +126,8 @@ async fn test_non_owner_cannot_see_or_change_app() {
     assert_eq!(status, StatusCode::OK);
     assert!(!dashboard.contains(HOST));
     assert!(!f.page(&f.other, &secrets).await.0.is_success());
+    let logs = f.page(&f.other, &format!("{}/logs", f.path)).await;
+    assert!(!logs.0.is_success() && !logs.1.contains("Output of"));
 
     for (path, form) in [
         (format!("{}/stop", f.path), ""),
@@ -159,4 +162,58 @@ async fn test_non_owner_cannot_see_or_change_app() {
 
     let container = f.app.deployment(HOST).await.unwrap().container_id.unwrap();
     f.app.runtime.stop_app(&container).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_logs_stay_readable_after_the_app_stops() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let logs = format!("{}/logs", f.path);
+    let (_, running) = f.page(&f.owner, &logs).await;
+    // Apps print what visitors send them, so it must not become HTML
+    assert!(running.contains("Output of &#60;mock-"), "{running}");
+    assert!(running.contains("Nothing yet."));
+
+    f.app
+        .submit(&f.owner, &format!("{}/stop", f.path), "")
+        .await;
+    let (_, stopped) = f.page(&f.owner, &logs).await;
+    assert!(stopped.contains("Not running."));
+    assert!(stopped.contains("Output of &#60;mock-"), "{stopped}");
+
+    f.app
+        .submit(&f.owner, &format!("{}/delete", f.path), "")
+        .await;
+    let kept: i64 = query_scalar("SELECT COUNT(*) FROM instance_logs")
+        .fetch_one(&f.app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+}
+
+#[tokio::test]
+async fn test_ended_sessions_are_deleted() {
+    let Some(app) = TestApp::start(LocalMockRuntime::new()).await else {
+        return;
+    };
+    let sessions = || async {
+        query_scalar::<_, i64>("SELECT COUNT(*) FROM tower_sessions.session")
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap()
+    };
+    let user = app.create_user(false).await;
+    app.create_user(false).await;
+    assert_eq!(sessions().await, 2);
+    app.submit(&user, "/panel/logout", "").await;
+    assert_eq!(sessions().await, 1);
+
+    assert_eq!(delete_expired_sessions(&app.db.pool).await.unwrap(), 0);
+    query("UPDATE tower_sessions.session SET expiry_date = NOW() - INTERVAL '1 minute'")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(delete_expired_sessions(&app.db.pool).await.unwrap(), 1);
+    assert_eq!(sessions().await, 0);
 }

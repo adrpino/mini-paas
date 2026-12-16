@@ -6,19 +6,22 @@ use axum::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use std::env::temp_dir;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::spawn;
 use uuid::Uuid;
 
 use crate::archive::secure_extract;
-use crate::build::build_image;
+use crate::build::{build_image, image_name, remove_old_images};
 use crate::crypto::{encode_hex, encrypt_secret};
-use crate::db::{claim_subdomain, create_stub_deployment, get_deployment_by_id};
+use crate::db::{claim_subdomain, create_stub_deployment, find_deployment};
 use crate::error::AppError;
-use crate::runtime::firecracker::sanitize_disk_name;
+use crate::lifecycle::{remove_build_output, stop_instance};
+use crate::runtime::firecracker::{disk_path, disks_dir};
 use crate::state::AppState;
-use crate::transmogrifier::transmogrify_docker_image;
+use crate::transmogrifier::{remove_extracted_files, transmogrify_docker_image};
 
 pub struct ApiUser {
     pub user_id: Uuid,
@@ -112,82 +115,10 @@ pub async fn deploy_handler(
         ));
     }
 
-    let deploy_id = Uuid::new_v4().to_string();
-    let base_tmp = PathBuf::from("/tmp").join(&deploy_id);
-    let archive_path = base_tmp.with_extension("tar.zst");
-    let extract_dir = base_tmp.clone();
-
-    // 1. Save archive to disk
-    fs::write(&archive_path, &body)
-        .map_err(|e| AppError(format!("Failed to save upload: {}", e)))?;
-
-    // Create the extraction directory
-    fs::create_dir_all(&extract_dir)
-        .map_err(|e| AppError(format!("Failed to create extract dir: {}", e)))?;
-
-    // 2. Securely extract
-    if let Err(e) = secure_extract(&archive_path, &extract_dir) {
-        // Cleanup on failure
-        let _ = fs::remove_file(&archive_path);
-        let _ = fs::remove_dir_all(&extract_dir);
-        return Err(e);
-    }
-
-    // 3. Build image via Nixpacks
-    // Named by deployment ID: names derived from the subdomain can collide ("my.app" and "my_app")
-    let image_name = format!("paas_app_{}", claimed.id);
-
-    let build_result = build_image(&extract_dir, &image_name).await;
-
-    // Cleanup local files after build (regardless of success/failure)
-    let _ = fs::remove_file(&archive_path);
-    let _ = fs::remove_dir_all(&extract_dir);
-
-    build_result?; // Bubble up build error if Nixpacks failed
-
-    // 4. Generate rootless ext4 microVM disk from the built image
-    let disks_dir = std::env::var("FIRECRACKER_DISKS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("mini-paas").join("disks"));
-
-    let disk_file_name = format!("{}.ext4", sanitize_disk_name(&image_name));
-    let target_disk_path = disks_dir.join(disk_file_name);
-
-    if let Err(e) = transmogrify_docker_image(&image_name, &target_disk_path).await {
-        if state.runtime.boots_from_disk() {
-            return Err(e);
-        }
-        println!(
-            "⚠️ [API] Notice: could not generate ext4 disk for {}: {}",
-            image_name, e
-        );
-    } else {
-        println!(
-            "📦 [API] Transmogrified {} into ext4 microVM disk at {}",
-            image_name,
-            target_disk_path.display()
-        );
-    }
-
-    // 5. If an old version of the app is running, kill it so the proxy boots the new version on next request.
-    // Looked up again because the app may have been started or stopped during the build.
-    let current = get_deployment_by_id(&state.db, &claimed.id)
+    // In its own task, so a client that disconnects does not leave a half-finished deploy behind
+    let image_name = spawn(deploy(state, claimed.id, body))
         .await
-        .map_err(|e| AppError(e.to_string()))?;
-    if let Some(container_id) = current.container_id {
-        println!(
-            "[API] Stopping old container {} for {}",
-            container_id, subdomain
-        );
-        let _ = state.runtime.stop_app(&container_id).await;
-    }
-
-    sqlx::query(
-        "UPDATE deployments SET image_name = $1, status = 'SLEEPING', container_id = NULL, address = NULL WHERE id = $2"
-    )
-    .bind(&image_name)
-    .bind(&claimed.id)
-    .execute(&state.db).await.map_err(|e| AppError(e.to_string()))?;
+        .map_err(|e| AppError(format!("Deploy task failed: {e}")))??;
 
     println!("[API] Deployment successful for {}", subdomain);
     Ok((
@@ -197,6 +128,104 @@ pub async fn deploy_handler(
             subdomain, image_name
         ),
     ))
+}
+
+/// Temporary directory of one deploy. Deleted on drop, so also when a step fails.
+struct UploadDir(PathBuf);
+
+impl UploadDir {
+    fn create() -> Result<Self, AppError> {
+        let dir = Self(temp_dir().join(format!("paas-deploy-{}", Uuid::new_v4())));
+        fs::create_dir(&dir.0)
+            .map_err(|e| AppError(format!("Failed to create upload directory: {e}")))?;
+        Ok(dir)
+    }
+}
+
+impl Drop for UploadDir {
+    fn drop(&mut self) {
+        remove_extracted_files(&self.0);
+    }
+}
+
+/// Builds the uploaded source and makes it the version that boots next. Returns the image name.
+async fn deploy(
+    state: Arc<AppState>,
+    deployment_id: String,
+    archive: Bytes,
+) -> Result<String, AppError> {
+    let upload = UploadDir::create()?;
+    let archive_path = upload.0.join("upload.tar.zst");
+    let source_dir = upload.0.join("source");
+
+    // 1. Save archive to disk
+    fs::write(&archive_path, &archive)
+        .map_err(|e| AppError(format!("Failed to save upload: {}", e)))?;
+    drop(archive); // up to 50 MB, and builds take minutes
+
+    // 2. Securely extract
+    fs::create_dir(&source_dir)
+        .map_err(|e| AppError(format!("Failed to create extract dir: {}", e)))?;
+    secure_extract(&archive_path, &source_dir)?;
+
+    // 3. Build image via Nixpacks
+    let image_name = image_name(&deployment_id);
+    let built = build_image(&source_dir, &image_name).await;
+    drop(upload);
+
+    // 4. Generate rootless ext4 microVM disk from the built image
+    let disk = match &built {
+        Ok(()) => {
+            transmogrify_docker_image(&image_name, &disk_path(&disks_dir(), &image_name)).await
+        }
+        Err(_) => Ok(0),
+    };
+
+    // 5. Switch to the new version, unless the app was deleted in the meantime
+    let _lock = state.locks.lock(&deployment_id).await;
+    let Some(current) = find_deployment(&state.db, &deployment_id)
+        .await
+        .map_err(|e| AppError(e.to_string()))?
+    else {
+        remove_build_output(&deployment_id).await?;
+        return Err(AppError(
+            "The app was deleted while it was being deployed".into(),
+        ));
+    };
+    built?;
+    if let Err(e) = disk {
+        if state.runtime.boots_from_disk() {
+            return Err(e);
+        }
+        println!(
+            "⚠️ [API] Notice: could not generate ext4 disk for {}: {}",
+            image_name, e
+        );
+    }
+
+    // If an old version of the app is running, stop it so the proxy boots the new version on next request
+    if let Some(container_id) = current.container_id {
+        println!("[API] Stopping old instance {container_id}");
+        stop_instance(
+            &state.db,
+            state.runtime.as_ref(),
+            &deployment_id,
+            &container_id,
+        )
+        .await?;
+    }
+
+    sqlx::query(
+        "UPDATE deployments SET image_name = $1, status = 'SLEEPING', container_id = NULL, address = NULL WHERE id = $2"
+    )
+    .bind(&image_name)
+    .bind(&deployment_id)
+    .execute(&state.db).await.map_err(|e| AppError(e.to_string()))?;
+
+    if let Err(e) = remove_old_images(&image_name).await {
+        println!("⚠️ [API] {}", e.0);
+    }
+    Ok(image_name)
 }
 
 #[derive(serde::Deserialize)]

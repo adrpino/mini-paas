@@ -129,6 +129,12 @@ impl AppRuntime for LocalMockRuntime {
     async fn is_alive(&self, instance_id: &str) -> bool {
         self.is_running(instance_id).await
     }
+
+    async fn logs(&self, instance_id: &str) -> Option<String> {
+        self.is_running(instance_id)
+            .await
+            .then(|| format!("Output of <{instance_id}>\n"))
+    }
 }
 
 #[cfg(test)]

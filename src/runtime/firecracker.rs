@@ -4,7 +4,8 @@ use firecracker_client::api::types::{
 };
 use firecracker_client::sdk::VmBuilder;
 use std::collections::HashMap;
-use std::fs::{create_dir_all, remove_file};
+use std::fs::{create_dir_all, read_dir, remove_file};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use super::AppRuntime;
 use super::guest::{INIT_PATH, write_env_disk};
 use super::network::{NetworkLease, NetworkPool};
 use crate::error::AppError;
+use crate::logs::LogBuffer;
 
 /// Pure function: Checks whether Linux KVM hardware virtualization (/dev/kvm) is present and accessible.
 pub fn is_kvm_available() -> bool {
@@ -38,6 +40,45 @@ pub fn sanitize_disk_name(image_name: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Where the disks that microVMs boot from are stored.
+pub fn disks_dir() -> PathBuf {
+    std::env::var("FIRECRACKER_DISKS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("mini-paas").join("disks"))
+}
+
+/// Pure function: Locates the disk generated from an image.
+pub fn disk_path(disks_dir: &Path, image_name: &str) -> PathBuf {
+    disks_dir.join(format!("{}.ext4", sanitize_disk_name(image_name)))
+}
+
+/// Deletes the disk generated from an image, and unfinished ones from interrupted deploys.
+pub fn remove_disks(disks_dir: &Path, image_name: &str) -> Result<(), AppError> {
+    let prefix = format!("{}.", sanitize_disk_name(image_name));
+    let entries = match read_dir(disks_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(AppError(format!(
+                "Failed to read {}: {e}",
+                disks_dir.display()
+            )));
+        }
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix)
+            && let Err(e) = remove_file(entry.path())
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(AppError(format!(
+                "Failed to delete {}: {e}",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Searches for the `firecracker` binary across system PATH and custom environment variables.
@@ -99,6 +140,7 @@ impl Drop for InstanceFiles {
 #[derive(Debug)]
 struct ActiveMicroVm {
     process: Child,
+    logs: LogBuffer,
     _files: InstanceFiles,
     /// Declared after the process, so the device is only offered again once the VM is gone.
     _network: NetworkLease,
@@ -139,10 +181,6 @@ impl FirecrackerRuntime {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/opt/mini-paas/kernels/vmlinux"));
 
-        let disks_dir = std::env::var("FIRECRACKER_DISKS_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir().join("mini-paas").join("disks"));
-
         let sockets_dir = std::env::var("FIRECRACKER_SOCKETS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir().join("mini-paas").join("sockets"));
@@ -150,7 +188,7 @@ impl FirecrackerRuntime {
         Self::with_config(
             firecracker_bin,
             kernel_path,
-            disks_dir,
+            disks_dir(),
             sockets_dir,
             NetworkPool::default(),
         )
@@ -226,8 +264,7 @@ impl AppRuntime for FirecrackerRuntime {
         let instance_id = format!("fc-{}", Uuid::new_v4());
 
         // 2. Locate the ext4 rootfs disk
-        let safe_name = sanitize_disk_name(image_name);
-        let disk_path = self.disks_dir.join(format!("{}.ext4", safe_name));
+        let disk_path = disk_path(&self.disks_dir, image_name);
 
         if !disk_path.exists() {
             return Err(AppError(format!(
@@ -246,15 +283,24 @@ impl AppRuntime for FirecrackerRuntime {
         };
         write_env_disk(&files.env_disk, &env_vars)?;
 
-        // 4. Spawn the Firecracker process. The guest console goes to the server's output.
-        let process = tokio::process::Command::new(&self.firecracker_bin)
+        // 4. Spawn the Firecracker process. Its output is the guest's console.
+        let mut process = tokio::process::Command::new(&self.firecracker_bin)
             .arg("--api-sock")
             .arg(&files.socket)
-            .args(["--level", "Warning"])
+            .args(["--level", "Error"])
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true) // Do not orphan the process if a later boot step fails
             .spawn()
             .map_err(|e| AppError(format!("Failed to spawn firecracker process: {}", e)))?;
+        let logs = LogBuffer::default();
+        if let Some(stdout) = process.stdout.take() {
+            logs.capture(stdout);
+        }
+        if let Some(stderr) = process.stderr.take() {
+            logs.capture(stderr);
+        }
 
         // 5. Wait for the UNIX domain socket to be ready
         let wait_for_socket = async {
@@ -272,8 +318,10 @@ impl AppRuntime for FirecrackerRuntime {
             })?;
 
         // 6. Configure and boot the microVM via SDK
+        // The kernel stays silent until the init script lets its errors, such as running out of
+        // memory, into the app's log
         let boot_args = format!(
-            "console=ttyS0 quiet reboot=k panic=-1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd \
+            "console=ttyS0 loglevel=1 reboot=k panic=-1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd \
             init={INIT_PATH} {}",
             slot.kernel_ip_arg()
         );
@@ -316,6 +364,7 @@ impl AppRuntime for FirecrackerRuntime {
             instance_id.clone(),
             ActiveMicroVm {
                 process,
+                logs,
                 _files: files,
                 _network: network,
             },
@@ -342,6 +391,11 @@ impl AppRuntime for FirecrackerRuntime {
             .is_some_and(|vm| matches!(vm.process.try_wait(), Ok(None)))
     }
 
+    async fn logs(&self, instance_id: &str) -> Option<String> {
+        let vms = self.active_vms.lock().await;
+        vms.get(instance_id).map(|vm| vm.logs.text())
+    }
+
     fn boots_from_disk(&self) -> bool {
         true
     }
@@ -350,11 +404,26 @@ impl AppRuntime for FirecrackerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::write;
+    use tempfile::tempdir;
 
     #[test]
     fn test_sanitize_disk_name() {
         assert_eq!(sanitize_disk_name("paas/my_app:v1.0"), "paas_my_app_v1_0");
         assert_eq!(sanitize_disk_name("test-node-app"), "test-node-app");
+    }
+
+    #[test]
+    fn test_remove_disks_only_touches_that_image() {
+        let dir = tempdir().unwrap();
+        for name in ["app.ext4", "app.x.partial", "app2.ext4"] {
+            write(dir.path().join(name), "").unwrap();
+        }
+        remove_disks(dir.path(), "app").unwrap();
+        let left: Vec<_> = read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].file_name(), "app2.ext4");
+        remove_disks(&dir.path().join("missing"), "app").unwrap();
     }
 
     #[test]

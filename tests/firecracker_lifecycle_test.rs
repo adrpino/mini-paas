@@ -1,8 +1,8 @@
 mod common;
 
-use common::{
-    TestApp, Tool, command_succeeds, kernel_path, missing_image, missing_tools, node_fixture,
-};
+use common::{TestApp, Tool, command_succeeds, example, kernel_path, missing_image, missing_tools};
+use mini_paas::db::get_instance_logs;
+use mini_paas::lifecycle::delete_app;
 use mini_paas::proxy::wait_for_http;
 use mini_paas::reaper::reap_idle_deployments;
 use mini_paas::runtime::AppRuntime;
@@ -17,6 +17,7 @@ use std::env::set_var;
 use std::fs::{read_dir, read_to_string, write};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tempfile::{TempDir, tempdir};
@@ -314,9 +315,28 @@ async fn test_microvm_shuts_down_when_its_app_exits() {
         .expect("the microVM kept running after its app exited");
 }
 
-/// The whole path: deploy through the API, cold start through the proxy, sleep, and wake up.
+/// Builds an upload from one of the apps in `examples/`.
+fn example_files(name: &str) -> Vec<(String, String)> {
+    read_dir(example(name))
+        .unwrap()
+        .flatten()
+        .map(|file| {
+            let name = file.file_name().into_string().unwrap();
+            (name, read_to_string(file.path()).unwrap())
+        })
+        .collect()
+}
+
+fn docker_output(args: &[&str]) -> String {
+    let output = Command::new("docker").args(args).output().unwrap();
+    assert!(output.status.success(), "docker {args:?} failed");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The whole path for every example: deploy through the API, cold start through the proxy, sleep,
+/// wake up, deploy again, and delete.
 #[tokio::test]
-async fn test_deployed_node_app_runs_in_a_microvm() {
+async fn test_examples_run_in_microvms_and_leave_nothing_behind() {
     if missing_microvm_tools() || missing_tools(&[Tool::Nixpacks]) {
         return;
     }
@@ -324,37 +344,69 @@ async fn test_deployed_node_app_runs_in_a_microvm() {
     let Some(app) = TestApp::start(runtime).await else {
         return;
     };
+    let disks = temp.path().join("disks");
     // SAFETY: no other test in this binary reads or writes this variable.
-    unsafe { set_var("FIRECRACKER_DISKS_DIR", temp.path().join("disks")) };
+    unsafe { set_var("FIRECRACKER_DISKS_DIR", &disks) };
     let user = app.create_user(false).await;
-    let host = "microvm.localhost";
-    let index = read_to_string(node_fixture().join("index.js")).unwrap();
-    let package = read_to_string(node_fixture().join("package.json")).unwrap();
-    let files = [("index.js", index.as_str()), ("package.json", &package)];
 
-    let deployed = app.deploy(&user, host, &files).await;
-    assert_eq!(deployed.status(), StatusCode::OK);
-    // The app runs from its disk, and the image has a new name on every run, so do not keep it
-    let image = app.deployment(host).await.unwrap().image_name;
-    assert!(command_succeeds("docker", &["rmi", &image]));
+    for (name, greeting, log) in [
+        ("node", "Hello from Node.js!", "Server running at port 3000"),
+        (
+            "python",
+            "Hello from Python!",
+            "Server running at port 3000",
+        ),
+        ("static", "Hello from a static site!", "GET / HTTP"),
+    ] {
+        let host = format!("{name}.localhost");
+        let mut files = example_files(name);
+        let deploy = async |files: &[(String, String)]| {
+            let files: Vec<_> = files
+                .iter()
+                .map(|(n, c)| (n.as_str(), c.as_str()))
+                .collect();
+            let deployed = app.deploy(&user, &host, &files).await;
+            assert_eq!(deployed.status(), StatusCode::OK, "{name}");
+        };
+        deploy(&files).await;
 
-    for round in ["cold start", "after sleeping"] {
-        let response = app.visit(host).await;
-        let status = response.status();
-        let body = response.text().await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{round}: {body}");
-        assert!(body.contains("Hello from the dynamically built Node application!"));
-        assert_eq!(app.runtime.active_vm_count().await, 1);
+        for round in ["cold start", "after sleeping"] {
+            let response = app.visit(&host).await;
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{name}, {round}: {body}");
+            assert!(body.contains(greeting), "{name}, {round}: {body}");
+            assert_eq!(app.runtime.active_vm_count().await, 1);
 
-        sleep(Duration::from_millis(200)).await; // let the proxy record the visit
-        query("UPDATE deployments SET last_accessed_at = NOW() - INTERVAL '10 minutes'")
-            .execute(&app.db.pool)
-            .await
-            .unwrap();
-        let reaped = reap_idle_deployments(&app.db.pool, app.runtime.as_ref(), 5)
-            .await
-            .unwrap();
-        assert_eq!(reaped, 1);
+            sleep(Duration::from_millis(200)).await; // let the proxy record the visit
+            query("UPDATE deployments SET last_accessed_at = NOW() - INTERVAL '10 minutes'")
+                .execute(&app.db.pool)
+                .await
+                .unwrap();
+            assert_eq!(reap_idle_deployments(&app.state, 5).await.unwrap(), 1);
+            assert_eq!(app.runtime.active_vm_count().await, 0);
+        }
+        let deployment = app.deployment(&host).await.unwrap();
+        let logs = get_instance_logs(&app.db.pool, &deployment.id).await;
+        let logs = logs.unwrap().unwrap().content;
+        assert!(logs.contains(log), "{name}: {logs}");
+        assert!(!logs.contains("SELinux"), "kernel messages: {logs}");
+
+        // The second version replaces the image of the first
+        files.push(("version.txt".to_string(), "2".to_string()));
+        deploy(&files).await;
+        let image = deployment.image_name;
+        let filter = format!("label=mini-paas.app={image}");
+        let images = || docker_output(&["images", "--all", "--quiet", "--filter", &filter]);
+        assert_eq!(images().lines().count(), 1, "{name}");
+
+        assert_eq!(app.visit(&host).await.status(), StatusCode::OK);
+        delete_app(&app.state, &deployment.id).await.unwrap();
         assert_eq!(app.runtime.active_vm_count().await, 0);
+        assert_eq!(images(), "", "{name}");
+        assert_eq!(read_dir(&disks).unwrap().count(), 0, "{name}");
+        let cache = format!("description~={image}");
+        let cache = docker_output(&["builder", "du", "--verbose", "--filter", &cache]);
+        assert!(!cache.contains("cached mount"), "{name}: {cache}");
     }
 }

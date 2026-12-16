@@ -117,8 +117,11 @@ pub fn kernel_path() -> PathBuf {
 
 // --- Fixtures ---
 
-pub fn node_fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/node_app")
+/// One of the apps in `examples/`.
+pub fn example(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join(name)
 }
 
 pub fn write_script(path: &Path, body: &str) {
@@ -213,6 +216,7 @@ pub struct TestUser {
 /// The real application router on a random port, backed by a private database.
 pub struct TestApp<R> {
     pub runtime: Arc<R>,
+    pub state: Arc<AppState>,
     pub db: TestDb,
     pub addr: SocketAddr,
     client: Client,
@@ -231,11 +235,12 @@ impl<R: AppRuntime + 'static> TestApp<R> {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let router = build_router(state);
+        let router = build_router(state.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         Some(Self {
             runtime,
+            state,
             db,
             addr,
             client: Client::builder().redirect(Policy::none()).build().unwrap(),

@@ -33,6 +33,11 @@ pub trait AppRuntime: Send + Sync {
         true
     }
 
+    /// The instance's recent output, or None if it is gone or the engine keeps none.
+    async fn logs(&self, _instance_id: &str) -> Option<String> {
+        None
+    }
+
     /// Whether apps boot from the disk generated at deploy time instead of from the image.
     fn boots_from_disk(&self) -> bool {
         false
@@ -86,6 +91,14 @@ impl AppRuntime for RuntimeEngine {
             Self::Docker(engine) => engine.is_alive(instance_id).await,
             Self::Mock(engine) => engine.is_alive(instance_id).await,
             Self::Firecracker(engine) => engine.is_alive(instance_id).await,
+        }
+    }
+
+    async fn logs(&self, instance_id: &str) -> Option<String> {
+        match self {
+            Self::Docker(engine) => engine.logs(instance_id).await,
+            Self::Mock(engine) => engine.logs(instance_id).await,
+            Self::Firecracker(engine) => engine.logs(instance_id).await,
         }
     }
 

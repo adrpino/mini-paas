@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use bollard::{
     API_DEFAULT_VERSION, Docker,
-    models::{ContainerCreateBody, HostConfig, PortBinding},
+    errors::Error as DockerError,
+    models::{ContainerCreateBody, HostConfig, HostConfigLogConfig, PortBinding},
     query_parameters::{
         CreateContainerOptions, InspectContainerOptions, RemoveContainerOptions,
         StartContainerOptions, StopContainerOptions,
@@ -10,9 +11,22 @@ use bollard::{
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
+use tokio::process::Command;
 
 use super::AppRuntime;
 use crate::error::AppError;
+use crate::logs::clean_log;
+
+/// Pure function: Whether Docker answered that the container does not exist.
+fn is_not_found(error: &DockerError) -> bool {
+    matches!(
+        error,
+        DockerError::DockerResponseServerError {
+            status_code: 404,
+            ..
+        }
+    )
+}
 
 pub struct DockerRuntime {
     client: Docker,
@@ -39,6 +53,35 @@ impl DockerRuntime {
             .map_err(|e| AppError(format!("Failed to connect to Docker daemon: {}", e)))?;
 
         Ok(Self { client })
+    }
+
+    /// Starts a created container and returns the host address of the given container port.
+    async fn start_container(
+        &self,
+        container_id: &str,
+        container_port: &str,
+    ) -> Result<SocketAddr, AppError> {
+        self.client
+            .start_container(container_id, None::<StartContainerOptions>)
+            .await?;
+
+        // Find out WHICH port Docker actually assigned
+        let inspect_res = self
+            .client
+            .inspect_container(container_id, None::<InspectContainerOptions>)
+            .await?;
+
+        let assigned_port = inspect_res
+            .network_settings
+            .and_then(|ns| ns.ports)
+            .and_then(|ports| ports.get(container_port).cloned())
+            .and_then(|bindings| bindings)
+            .and_then(|bindings| bindings.first().cloned())
+            .and_then(|binding| binding.host_port.clone())
+            .and_then(|port_str| port_str.parse::<u16>().ok())
+            .ok_or_else(|| AppError("Failed to extract mapped port from Docker".into()))?;
+
+        Ok((Ipv4Addr::LOCALHOST, assigned_port).into())
     }
 }
 
@@ -76,6 +119,15 @@ impl AppRuntime for DockerRuntime {
             cap_drop: Some(vec!["ALL".to_string()]),
 
             port_bindings: Some(port_bindings),
+
+            // By default Docker keeps everything an app prints, without limit
+            log_config: Some(HostConfigLogConfig {
+                typ: Some("json-file".to_string()),
+                config: Some(HashMap::from([
+                    ("max-size".to_string(), "10m".to_string()),
+                    ("max-file".to_string(), "1".to_string()),
+                ])),
+            }),
             ..Default::default()
         };
 
@@ -95,28 +147,14 @@ impl AppRuntime for DockerRuntime {
 
         let container_id = create_res.id;
 
-        // 3. Start the container
-        self.client
-            .start_container(&container_id, None::<StartContainerOptions>)
-            .await?;
-
-        // 4. Inspect the running container to find out WHICH port Docker actually assigned to it
-        let inspect_res = self
-            .client
-            .inspect_container(&container_id, None::<InspectContainerOptions>)
-            .await?;
-
-        let assigned_port = inspect_res
-            .network_settings
-            .and_then(|ns| ns.ports)
-            .and_then(|ports| ports.get(container_port).cloned())
-            .and_then(|bindings| bindings)
-            .and_then(|bindings| bindings.first().cloned())
-            .and_then(|binding| binding.host_port.clone())
-            .and_then(|port_str| port_str.parse::<u16>().ok())
-            .ok_or_else(|| AppError("Failed to extract mapped port from Docker".into()))?;
-
-        Ok((container_id, (Ipv4Addr::LOCALHOST, assigned_port).into()))
+        // 3. Start it. A container that fails to start still exists, so remove it.
+        match self.start_container(&container_id, container_port).await {
+            Ok(address) => Ok((container_id, address)),
+            Err(e) => {
+                let _ = self.stop_app(&container_id).await;
+                Err(e)
+            }
+        }
     }
 
     /// Gracefully stops and forcefully removes a container.
@@ -131,6 +169,7 @@ impl AppRuntime for DockerRuntime {
             .client
             .stop_container(container_id, Some(stop_options))
             .await
+            && !is_not_found(&e)
         {
             println!("⚠️ Warning stopping container {}: {}", container_id, e);
         }
@@ -141,10 +180,35 @@ impl AppRuntime for DockerRuntime {
             ..Default::default()
         };
 
-        self.client
+        match self
+            .client
             .remove_container(container_id, Some(rm_options))
-            .await?;
+            .await
+        {
+            Err(e) if !is_not_found(&e) => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
 
-        Ok(())
+    async fn is_alive(&self, container_id: &str) -> bool {
+        match self
+            .client
+            .inspect_container(container_id, None::<InspectContainerOptions>)
+            .await
+        {
+            Ok(container) => container.state.and_then(|s| s.running).unwrap_or(false),
+            Err(e) => !is_not_found(&e),
+        }
+    }
+
+    async fn logs(&self, container_id: &str) -> Option<String> {
+        // Through a shell, which merges both outputs in the order they were written
+        let output = Command::new("sh")
+            .args(["-c", "exec docker logs --tail 1000 \"$1\" 2>&1", "sh"])
+            .arg(container_id)
+            .output()
+            .await
+            .ok()?;
+        output.status.success().then(|| clean_log(&output.stdout))
     }
 }

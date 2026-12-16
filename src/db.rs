@@ -169,6 +169,76 @@ pub async fn get_deployment_by_id(pool: &PgPool, id: &str) -> Result<Deployment,
         .await
 }
 
+/// Like `get_deployment_by_id`, for callers that expect the app may have been deleted.
+pub async fn find_deployment(pool: &PgPool, id: &str) -> Result<Option<Deployment>, sqlx::Error> {
+    sqlx::query_as::<_, Deployment>("SELECT * FROM deployments WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Lists running apps that may sleep and had no requests for the given time.
+pub async fn get_idle_deployments(
+    pool: &PgPool,
+    idle_minutes: i32,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT id FROM deployments
+        WHERE status = 'RUNNING'
+          AND scale_to_zero
+          AND last_accessed_at < NOW() - make_interval(mins => $1)
+        "#,
+    )
+    .bind(idle_minutes)
+    .fetch_all(pool)
+    .await
+}
+
+/// Keeps the output of an app's stopped instance, replacing that of the one before.
+pub async fn save_instance_logs(
+    pool: &PgPool,
+    deployment_id: &str,
+    content: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        INSERT INTO instance_logs (deployment_id, content) VALUES ($1, $2)
+        ON CONFLICT (deployment_id) DO UPDATE
+        SET content = EXCLUDED.content, stopped_at = CURRENT_TIMESTAMP
+        "#,
+    )
+    .bind(deployment_id)
+    .bind(content)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct InstanceLogs {
+    pub content: String,
+    pub stopped_at: OffsetDateTime,
+}
+
+pub async fn get_instance_logs(
+    pool: &PgPool,
+    deployment_id: &str,
+) -> Result<Option<InstanceLogs>, sqlx::Error> {
+    sqlx::query_as("SELECT content, stopped_at FROM instance_logs WHERE deployment_id = $1")
+        .bind(deployment_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Deletes dashboard sessions nobody can use anymore. Returns how many there were.
+pub async fn delete_expired_sessions(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(r#"DELETE FROM "tower_sessions"."session" WHERE expiry_date < NOW()"#)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn set_deployment_sleeping(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE deployments SET status = 'SLEEPING', container_id = NULL, address = NULL WHERE id = $1"

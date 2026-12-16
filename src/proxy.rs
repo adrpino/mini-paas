@@ -1,10 +1,10 @@
 use axum::{
-    body::Body,
+    body::{Body, HttpBody},
     extract::{Request, State},
     http::StatusCode,
     response::Response,
 };
-use reqwest::Client;
+use reqwest::{Body as RequestBody, Client};
 use secrecy::ExposeSecret;
 use sqlx::Row;
 use std::collections::HashMap;
@@ -20,10 +20,14 @@ use tokio::{
 use crate::crypto::decrypt_secret;
 use crate::db::get_deployment_by_id;
 use crate::error::AppError;
+use crate::lifecycle::stop_instance;
 use crate::state::{AppState, ColdStart};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// The port apps must listen on, which they are told in `PORT`.
+const APP_PORT: u16 = 3000;
 
 /// Pure function: Extracts the clean subdomain hostname from the incoming HTTP Host header.
 /// Strips optional port specifications (e.g., `"my-app.localhost:8080"` -> `"my-app.localhost"`).
@@ -53,10 +57,13 @@ pub async fn wait_for_http(
     let poll = async {
         loop {
             // A booting microVM drops packets instead of refusing them, so give up on each
-            // connection quickly rather than waiting for TCP to retry.
-            let connected = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await;
+            // connection quickly rather than waiting for TCP to retry. Close it before the request:
+            // an app that serves one connection at a time would wait for this one forever.
+            let connected = timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
+                .await
+                .is_ok_and(|connection| connection.is_ok());
             // Any HTTP status (200, 404, etc.) indicates the server is up.
-            if matches!(connected, Ok(Ok(_))) && client.get(&url).send().await.is_ok() {
+            if connected && client.get(&url).send().await.is_ok() {
                 return;
             }
             sleep(POLL_INTERVAL).await;
@@ -128,6 +135,7 @@ async fn cold_boot_deployment(
     state: &AppState,
     deployment_id: &str,
 ) -> Result<SocketAddr, AppError> {
+    let _lock = state.locks.lock(deployment_id).await;
     // Another request may have finished booting it since the caller looked
     let deployment = get_deployment_by_id(&state.db, deployment_id)
         .await
@@ -141,33 +149,44 @@ async fn cold_boot_deployment(
             return parse_address(address);
         }
         // It crashed or lost its address: free what it still holds before replacing it
-        if let Err(e) = state.runtime.stop_app(instance_id).await {
+        let stopped = stop_instance(
+            &state.db,
+            state.runtime.as_ref(),
+            deployment_id,
+            instance_id,
+        )
+        .await;
+        if let Err(e) = stopped {
             println!("⚠️ [ROUTER] Failed to clean up instance {instance_id}: {e}");
         }
     }
     let memory_limit_mb = i64::from(deployment.memory_limit_mb.unwrap_or(128));
 
-    let injected_env_vars = fetch_and_decrypt_env_vars(state, deployment_id).await;
-
-    // Nixpacks standard default port
-    let target_internal_port = "3000/tcp";
+    let mut env_vars = fetch_and_decrypt_env_vars(state, deployment_id).await;
+    // Any other value would make the app unreachable
+    env_vars.retain(|variable| !variable.starts_with("PORT="));
+    env_vars.push(format!("PORT={APP_PORT}"));
 
     let (instance_id, address) = state
         .runtime
         .start_app(
             &deployment.image_name,
-            target_internal_port,
+            &format!("{APP_PORT}/tcp"),
             memory_limit_mb,
-            injected_env_vars,
+            env_vars,
         )
         .await?;
 
-    // Probe the newly booted application
-    let ready = wait_for_http(&state.http_client, address, Duration::from_secs(5)).await;
-
-    // The instance is not in the database yet, so the reaper would never find it
-    if let Err(e) = ready {
-        if let Err(stop_err) = state.runtime.stop_app(&instance_id).await {
+    // Until it is in the database, nothing else could ever stop this instance
+    if let Err(e) = register_when_ready(state, deployment_id, &instance_id, address).await {
+        let stopped = stop_instance(
+            &state.db,
+            state.runtime.as_ref(),
+            deployment_id,
+            &instance_id,
+        )
+        .await;
+        if let Err(stop_err) = stopped {
             println!(
                 "⚠️ [ROUTER] Failed to stop unresponsive instance {}: {}",
                 instance_id, stop_err
@@ -176,23 +195,33 @@ async fn cold_boot_deployment(
         return Err(e);
     }
 
-    // Update database state to RUNNING
-    sqlx::query(
-        "UPDATE deployments SET status = 'RUNNING', container_id = $1, address = $2, last_accessed_at = CURRENT_TIMESTAMP WHERE id = $3",
-    )
-    .bind(&instance_id)
-    .bind(address.to_string())
-    .bind(deployment_id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| AppError(format!("Failed to update deployment state: {}", e)))?;
-
     println!(
         "🚀 [ROUTER] Deployment {} awake with instance {} on {}",
         deployment_id, instance_id, address
     );
 
     Ok(address)
+}
+
+/// Waits for a new instance to respond and marks its deployment as running.
+async fn register_when_ready(
+    state: &AppState,
+    deployment_id: &str,
+    instance_id: &str,
+    address: SocketAddr,
+) -> Result<(), AppError> {
+    wait_for_http(&state.http_client, address, Duration::from_secs(5)).await?;
+
+    sqlx::query(
+        "UPDATE deployments SET status = 'RUNNING', container_id = $1, address = $2, last_accessed_at = CURRENT_TIMESTAMP WHERE id = $3",
+    )
+    .bind(instance_id)
+    .bind(address.to_string())
+    .bind(deployment_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError(format!("Failed to update deployment state: {}", e)))?;
+    Ok(())
 }
 
 fn parse_address(address: &str) -> Result<SocketAddr, AppError> {
@@ -284,17 +313,16 @@ pub async fn handle_proxy(
     let method = req.method().clone();
     let headers = req.headers().clone();
 
-    let body_bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
-        .await
-        .map_err(|e| AppError(e.to_string()))?;
-
-    let proxy_res = state
+    // Passed on as it arrives: an upload held in memory could exhaust it
+    let mut proxy_req = state
         .http_client
         .request(method, &target_url)
-        .headers(headers)
-        .body(body_bytes)
-        .send()
-        .await?;
+        .headers(headers);
+    let body = req.into_body();
+    if !body.is_end_stream() {
+        proxy_req = proxy_req.body(RequestBody::wrap_stream(body.into_data_stream()));
+    }
+    let proxy_res = proxy_req.send().await?;
 
     // 4. STREAM RESPONSE BACK TO CLIENT
     let mut response_builder = Response::builder().status(proxy_res.status());
