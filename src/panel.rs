@@ -10,12 +10,14 @@ use axum::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use tokio::spawn;
 use tower_sessions::Session;
 
 use crate::crypto::{self, encode_hex};
-use crate::db::{self, ApiKeyRow, Deployment, EnvVarRow};
+use crate::db::{self, ApiKeyRow, Deployment, EnvVarRow, InstanceLogs};
 
 use crate::error::AppError;
+use crate::lifecycle::{delete_app, stop_instance};
 use crate::state::AppState;
 
 // --- Askama Templates ---
@@ -50,6 +52,16 @@ struct ApiKeysTemplate {
 struct SecretsTemplate {
     deployment: Deployment,
     env_vars: Vec<EnvVarRow>,
+}
+
+#[derive(Template)]
+#[template(path = "logs.html")]
+struct LogsTemplate {
+    deployment: Deployment,
+    /// Output of the running instance.
+    current: Option<String>,
+    /// Output of the instance that stopped last.
+    previous: Option<InstanceLogs>,
 }
 
 // --- Forms ---
@@ -180,9 +192,10 @@ async fn handle_login(
     Ok((StatusCode::UNAUTHORIZED, Html(html)).into_response())
 }
 
-async fn handle_logout(session: Session) -> impl IntoResponse {
-    session.clear().await;
-    Redirect::to("/panel/login")
+async fn handle_logout(session: Session) -> Result<impl IntoResponse, AppError> {
+    // Unlike clearing it, this also deletes the session from the database
+    session.flush().await.map_err(|e| AppError(e.to_string()))?;
+    Ok(Redirect::to("/panel/login"))
 }
 
 async fn show_dashboard(
@@ -217,10 +230,15 @@ async fn stop_deployment(
     Path(id): Path<String>,
     user: AuthenticatedUser,
 ) -> Result<impl IntoResponse, AppError> {
-    // 1. Get container ID & Stop Docker container
-    let deployment = authorized_deployment(&state, &user, &id).await?;
+    authorized_deployment(&state, &user, &id).await?;
+
+    // 1. Stop the instance. Looked up once locked, because it may have just been replaced.
+    let _lock = state.locks.lock(&id).await;
+    let deployment = db::get_deployment_by_id(&state.db, &id)
+        .await
+        .map_err(|e| AppError(e.to_string()))?;
     if let Some(cid) = deployment.container_id {
-        let _ = state.runtime.stop_app(&cid).await;
+        stop_instance(&state.db, state.runtime.as_ref(), &id, &cid).await?;
 
         // 2. Update DB state
         db::set_deployment_sleeping(&state.db, &id)
@@ -242,19 +260,39 @@ async fn delete_deployment(
     Path(id): Path<String>,
     user: AuthenticatedUser,
 ) -> Result<impl IntoResponse, AppError> {
-    // 1. Get container ID & Stop Docker container
-    let deployment = authorized_deployment(&state, &user, &id).await?;
-    if let Some(cid) = deployment.container_id {
-        let _ = state.runtime.stop_app(&cid).await;
-    }
+    authorized_deployment(&state, &user, &id).await?;
 
-    // 2. Delete from DB (CASCADE will handle environment_variables)
-    db::delete_deployment(&state.db, &id)
+    // In its own task, so closing the page does not leave it half done
+    spawn(async move { delete_app(&state, &id).await })
         .await
-        .map_err(|e| AppError(e.to_string()))?;
+        .map_err(|e| AppError(format!("Delete task failed: {e}")))??;
 
     // Return empty 200 OK so HTMX removes the row from the DOM entirely
     Ok((StatusCode::OK, "").into_response())
+}
+
+async fn show_logs(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    user: AuthenticatedUser,
+) -> Result<impl IntoResponse, AppError> {
+    let deployment = authorized_deployment(&state, &user, &id).await?;
+    let current = match &deployment.container_id {
+        Some(instance_id) => state.runtime.logs(instance_id).await,
+        None => None,
+    };
+    let previous = db::get_instance_logs(&state.db, &id)
+        .await
+        .map_err(|e| AppError(e.to_string()))?;
+
+    let html = LogsTemplate {
+        deployment,
+        current,
+        previous,
+    }
+    .render()
+    .unwrap();
+    Ok(Html(html).into_response())
 }
 
 // --- API Key Handlers ---
@@ -406,6 +444,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/deployments", post(create_app))
         .route("/deployments/{id}/stop", post(stop_deployment))
         .route("/deployments/{id}/delete", post(delete_deployment))
+        .route("/deployments/{id}/logs", get(show_logs))
         // New UI routes
         .route("/api-keys", get(show_api_keys).post(create_api_key))
         .route("/api-keys/{id}/delete", post(revoke_api_key))

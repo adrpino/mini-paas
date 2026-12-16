@@ -1,79 +1,71 @@
-use sqlx::{PgPool, Row};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::interval;
 
+use crate::db::{
+    delete_expired_sessions, find_deployment, get_idle_deployments, set_deployment_sleeping,
+};
 use crate::error::AppError;
-use crate::runtime::AppRuntime;
+use crate::lifecycle::stop_instance;
+use crate::state::AppState;
 
 /// Performs a single sweep across the database for idle running deployments and scales them to zero.
 /// Returns the number of deployments successfully put to sleep.
 pub async fn reap_idle_deployments(
-    db: &PgPool,
-    runtime: &dyn AppRuntime,
-    idle_timeout_minutes: i64,
+    state: &AppState,
+    idle_timeout_minutes: i32,
 ) -> Result<usize, AppError> {
-    // 1. Find all apps that are marked as RUNNING, are allowed to scale to zero,
-    // and haven't been accessed in the configured idle window.
-    let query = format!(
-        r#"
-        SELECT id, container_id 
-        FROM deployments 
-        WHERE status = 'RUNNING' 
-          AND scale_to_zero = TRUE 
-          AND last_accessed_at < NOW() - INTERVAL '{} minutes'
-        "#,
-        idle_timeout_minutes
-    );
-
-    let idle_apps = sqlx::query(&query)
-        .fetch_all(db)
+    let idle_apps = get_idle_deployments(&state.db, idle_timeout_minutes)
         .await
         .map_err(|e| AppError(format!("Failed to query idle deployments: {}", e)))?;
 
     let mut reaped_count = 0;
-
-    for row in idle_apps {
-        let app_id: String = row.get("id");
-        let container_id_opt: Option<String> = row.get("container_id");
-
-        if let Some(container_id) = container_id_opt {
-            println!(
-                "💤 [REAPER] Deployment {} (instance: {}) idle for >{} mins. Putting to sleep...",
-                app_id, container_id, idle_timeout_minutes
-            );
-
-            // 2. Kill the running container or microVM instance
-            if let Err(e) = runtime.stop_app(&container_id).await {
-                println!(
-                    "⚠️ [REAPER] Warning stopping instance {}: {}",
-                    container_id, e
-                );
-            }
-
-            // 3. Update the database state to SLEEPING
-            let update_query =
-                "UPDATE deployments SET status = 'SLEEPING', address = NULL WHERE id = $1";
-            if let Err(e) = sqlx::query(update_query).bind(&app_id).execute(db).await {
-                println!(
-                    "⚠️ [REAPER] Failed to update DB state for app {}: {}",
-                    app_id, e
-                );
-            } else {
-                println!(
-                    "🪦 [REAPER] Deployment {} successfully put to sleep.",
-                    app_id
-                );
-                reaped_count += 1;
-            }
+    for app_id in idle_apps {
+        match put_to_sleep(state, &app_id, idle_timeout_minutes).await {
+            Ok(true) => reaped_count += 1,
+            Ok(false) => {}
+            // It stays marked as running, so the next sweep tries again
+            Err(e) => println!("⚠️ [REAPER] Failed to put {app_id} to sleep: {}", e.0),
         }
     }
-
     Ok(reaped_count)
 }
 
-/// Spawns a background task that periodically scans for and terminates idle containers.
-pub fn start_reaper(db: PgPool, runtime: Arc<dyn AppRuntime>) {
+/// Returns false if the app is no longer idle.
+async fn put_to_sleep(
+    state: &AppState,
+    app_id: &str,
+    idle_timeout_minutes: i32,
+) -> Result<bool, AppError> {
+    let _lock = state.locks.lock(app_id).await;
+
+    // It may have been visited, stopped or deleted before we got the lock
+    let still_idle = get_idle_deployments(&state.db, idle_timeout_minutes)
+        .await
+        .map_err(|e| AppError(e.to_string()))?
+        .iter()
+        .any(|id| id == app_id);
+    let deployment = find_deployment(&state.db, app_id)
+        .await
+        .map_err(|e| AppError(e.to_string()))?;
+    let Some(deployment) = deployment.filter(|_| still_idle) else {
+        return Ok(false);
+    };
+
+    if let Some(instance_id) = deployment.container_id {
+        println!(
+            "💤 [REAPER] Deployment {app_id} (instance: {instance_id}) idle for >{idle_timeout_minutes} mins. Putting to sleep..."
+        );
+        stop_instance(&state.db, state.runtime.as_ref(), app_id, &instance_id).await?;
+    }
+    set_deployment_sleeping(&state.db, app_id)
+        .await
+        .map_err(|e| AppError(e.to_string()))?;
+    Ok(true)
+}
+
+/// Spawns a background task that periodically stops idle instances and deletes expired sessions.
+pub fn start_reaper(state: Arc<AppState>) {
     tokio::spawn(async move {
         // Run the garbage collection check every 60 seconds
         let mut timer = interval(Duration::from_secs(60));
@@ -81,8 +73,11 @@ pub fn start_reaper(db: PgPool, runtime: Arc<dyn AppRuntime>) {
         loop {
             timer.tick().await;
 
-            if let Err(e) = reap_idle_deployments(&db, runtime.as_ref(), 5).await {
+            if let Err(e) = reap_idle_deployments(&state, 5).await {
                 println!("⚠️ [REAPER] Periodic sweep error: {}", e);
+            }
+            if let Err(e) = delete_expired_sessions(&state.db).await {
+                println!("⚠️ [REAPER] Failed to delete expired sessions: {e}");
             }
         }
     });

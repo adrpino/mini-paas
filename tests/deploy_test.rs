@@ -2,17 +2,21 @@
 //! Lives in its own file with a single test because it changes PATH, which is process-wide.
 mod common;
 
-use common::{TestApp, write_script};
+use common::{TestApp, TestUser, write_script};
 use mini_paas::runtime::mock::LocalMockRuntime;
 use reqwest::StatusCode;
 use std::{
-    env::{set_var, var},
-    fs::{create_dir, read_to_string},
+    env::{set_var, temp_dir, var},
+    fs::{create_dir, create_dir_all, read_dir, read_to_string, write},
     path::Path,
     time::Duration,
 };
 use tempfile::tempdir;
-use tokio::{join, runtime::Runtime, time::sleep};
+use tokio::{
+    join,
+    runtime::Runtime,
+    time::{sleep, timeout},
+};
 
 #[test]
 fn test_deploy_flow_with_stub_builder() {
@@ -30,8 +34,14 @@ fn test_deploy_flow_with_stub_builder() {
             images.display()
         ),
     );
-    // Disk generation is best-effort in the handler, so failing here keeps Docker out of the test.
-    write_script(&bin.join("docker"), "exit 1");
+    // Deletes the images stored above. Disk generation fails, but is best-effort in the handler.
+    write_script(
+        &bin.join("docker"),
+        &format!(
+            "case \"$1 $2\" in\n'image rm') rm \"{}/$3\" ;;\n'image prune') ;;\n*) exit 1 ;;\nesac",
+            images.display()
+        ),
+    );
 
     let path = format!("{}:{}", bin.display(), var("PATH").unwrap());
     // SAFETY: this is the only test in this binary and no runtime threads exist yet.
@@ -48,6 +58,9 @@ fn test_deploy_flow_with_stub_builder() {
         rejected_deploy_leaves_the_owners_image_alone(&app, &images).await;
         similar_subdomains_do_not_share_an_image(&app).await;
         app_started_during_a_build_is_stopped(&app).await;
+        deleting_an_app_deletes_its_files(&app, &images, &temp.path().join("disks")).await;
+        app_deleted_during_a_build_stays_deleted(&app, &images).await;
+        deploy_finishes_without_its_client(&app).await;
     });
 }
 
@@ -130,4 +143,68 @@ async fn app_started_during_a_build_is_stopped(app: &TestApp<LocalMockRuntime>) 
     });
     assert_eq!(deployed.status(), StatusCode::OK);
     assert_eq!(app.runtime.active_instances_count().await, before);
+}
+
+async fn delete(app: &TestApp<LocalMockRuntime>, user: &TestUser, host: &str) -> StatusCode {
+    let id = app.deployment(host).await.unwrap().id;
+    let path = format!("/panel/deployments/{id}/delete");
+    app.submit(user, &path, "").await.status()
+}
+
+async fn deleting_an_app_deletes_its_files(
+    app: &TestApp<LocalMockRuntime>,
+    images: &Path,
+    disks: &Path,
+) {
+    let user = app.create_user(false).await;
+    let host = "delete.localhost";
+    app.deploy(&user, host, &[("index.js", "v1")]).await;
+    assert_eq!(app.visit(host).await.status(), StatusCode::OK);
+    let instances = app.runtime.active_instances_count().await;
+    let image = app.deployment(host).await.unwrap().image_name;
+    create_dir_all(disks).unwrap();
+    write(disks.join(format!("{image}.ext4")), "").unwrap();
+
+    assert_eq!(delete(app, &user, host).await, StatusCode::OK);
+    assert!(app.deployment(host).await.is_none());
+    assert!(!images.join(image).exists());
+    assert_eq!(read_dir(disks).unwrap().count(), 0);
+    assert_eq!(app.runtime.active_instances_count().await, instances - 1);
+}
+
+async fn app_deleted_during_a_build_stays_deleted(app: &TestApp<LocalMockRuntime>, images: &Path) {
+    let user = app.create_user(false).await;
+    let host = "gone.localhost";
+    let before = read_dir(images).unwrap().count();
+    let (deployed, _) = join!(app.deploy(&user, host, &[("index.js", "slow v1")]), async {
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(delete(app, &user, host).await, StatusCode::OK);
+    });
+    assert!(!deployed.status().is_success());
+    assert!(app.deployment(host).await.is_none());
+    assert_eq!(read_dir(images).unwrap().count(), before);
+}
+
+async fn deploy_finishes_without_its_client(app: &TestApp<LocalMockRuntime>) {
+    let user = app.create_user(false).await;
+    let host = "offline.localhost";
+    let files = [("index.js", "slow marker-of-the-offline-test")];
+    let deploy = app.deploy(&user, host, &files);
+    assert!(timeout(Duration::from_millis(500), deploy).await.is_err());
+    assert_eq!(uploads_containing("marker-of-the-offline-test"), 1);
+
+    sleep(Duration::from_secs(3)).await;
+    assert_ne!(app.deployment(host).await.unwrap().image_name, "none");
+    assert_eq!(uploads_containing("marker-of-the-offline-test"), 0);
+}
+
+/// Counts the temporary deploy directories with this text, as other servers may have their own.
+fn uploads_containing(text: &str) -> usize {
+    read_dir(temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            read_to_string(entry.path().join("source/index.js")).is_ok_and(|s| s.contains(text))
+        })
+        .count()
 }

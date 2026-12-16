@@ -4,6 +4,8 @@ pub mod build;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod lifecycle;
+pub mod logs;
 pub mod panel;
 pub mod proxy;
 pub mod reaper;

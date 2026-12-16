@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+
+{% block title %}Logs - Mini-PaaS{% endblock %}
+
+{% block content %}
+<style>
+    /* Reversed, so the box opens at its newest line and stays there */
+    .log-box {
+        display: flex;
+        flex-direction: column-reverse;
+        max-height: 24rem;
+        overflow: auto;
+        background-color: #1a202c;
+        border-radius: 6px;
+    }
+
+    .log-box pre {
+        margin: 0;
+        padding: 1rem;
+        color: #e2e8f0;
+        font-size: 0.8125rem;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+    }
+
+    .muted {
+        color: var(--text-muted);
+        font-size: 0.875rem;
+    }
+</style>
+
+<div style="display: flex; gap: 1rem; align-items: center; margin-bottom: 2rem;">
+    <h1 style="margin: 0;">Logs: {{ deployment.subdomain }}</h1>
+    <a href="/panel" style="color: var(--text-muted); text-decoration: none;">&larr; Back to Dashboard</a>
+</div>
+
+<div class="card" style="margin-bottom: 2rem;">
+    <h3 style="margin-top: 0;">Now</h3>
+    <div class="log-box">
+        {# Pauses while text is selected, so it can be copied #}
+        <pre id="current-log" hx-get="/panel/deployments/{{ deployment.id }}/logs" hx-select="#current-log" hx-swap="outerHTML" hx-trigger="every 3s [getSelection().isCollapsed]">
+{%- if let Some(text) = current -%}
+    {%- if text.is_empty() -%}Running, but nothing printed yet.{%- else -%}{{ text }}{%- endif -%}
+{%- else -%}
+    Not running. It starts when someone visits it.
+{%- endif -%}
+        </pre>
+    </div>
+</div>
+
+<div class="card">
+    <h3 style="margin-top: 0;">Before it last stopped</h3>
+    {% if let Some(logs) = previous %}
+    <p class="muted">Stopped {{ logs.stopped_at.format(time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]")).unwrap() }} UTC. If the app crashed or failed to start, the reason is usually near the end.</p>
+    <div class="log-box"><pre>{{ logs.content }}</pre></div>
+    {% else %}
+    <p class="muted">Nothing yet.</p>
+    {% endif %}
+</div>
+{% endblock %}

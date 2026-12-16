@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::OnceCell;
 
 use crate::error::AppError;
+use crate::lifecycle::AppLocks;
 use crate::runtime::{
     AppRuntime, RuntimeEngine, docker::DockerRuntime, firecracker::FirecrackerRuntime,
     mock::LocalMockRuntime,
@@ -36,6 +37,7 @@ pub struct AppState {
     pub master_key: SecretString,
     /// Cold starts in progress, by deployment ID.
     pub cold_starts: Mutex<HashMap<String, ColdStart>>,
+    pub locks: AppLocks,
 }
 
 impl AppState {
@@ -93,6 +95,7 @@ impl AppState {
             db,
             master_key,
             cold_starts: Mutex::default(),
+            locks: AppLocks::default(),
         }
     }
 }

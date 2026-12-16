@@ -7,7 +7,7 @@ FIRECRACKER_DISKS_DIR ?= $(or $(call dotenv,FIRECRACKER_DISKS_DIR),$(HOME)/.mini
 PAAS_RUNTIME ?= $(or $(call dotenv,PAAS_RUNTIME),$(if $(wildcard /sys/class/net/paas-tap0),firecracker,docker))
 export PAAS_PORT PAAS_DB_PORT FIRECRACKER_DISKS_DIR PAAS_RUNTIME
 
-.PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc test-net test-proxy lint fmt dev clean setup-firecracker vm-up vm-down vm-shell vm-provision
+.PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc test-net test-proxy lint fmt dev demo clean setup-firecracker vm-up vm-down vm-shell vm-provision
 
 # Default target
 help:
@@ -30,6 +30,7 @@ help:
 	@echo "  make lint         - Run cargo fmt check and clippy with -D warnings"
 	@echo "  make fmt          - Format all Rust code"
 	@echo "  make dev          - Start the database and run the mini-paas server locally"
+	@echo "  make demo         - Deploy the apps in examples/ to the running server"
 	@echo "  make clean        - Clean target/ artifacts and temporary disk files"
 
 up: db-up
@@ -90,6 +91,14 @@ fmt:
 dev: $(if $(or $(DATABASE_URL),$(call dotenv,DATABASE_URL)),,db-up)
 	@echo "Dashboard: http://localhost:$(PAAS_PORT)/panel (apps run in $(PAAS_RUNTIME))"
 	cargo run --bin mini-paas
+
+# The server must be running (`make dev`)
+demo: export PAAS_SERVER_URL ?= http://localhost:$(PAAS_PORT)
+demo: export ADMIN_EMAIL ?= $(or $(call dotenv,ADMIN_EMAIL),admin@example.com)
+demo: export ADMIN_PASSWORD ?= $(or $(call dotenv,ADMIN_PASSWORD),admin)
+demo:
+	cargo build --quiet --bin paas
+	scripts/demo.sh target/debug/paas
 
 clean:
 	cargo clean

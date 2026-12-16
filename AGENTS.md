@@ -33,6 +33,12 @@ This document establishes development conventions, architectural rules, and codi
 * **Engine Selection:** The runtime is chosen by the `PAAS_RUNTIME` env var (`mock`, `docker`, or `firecracker`) in `src/state.rs`. The server defaults to `docker` and never auto-detects. Only the Makefile picks Firecracker by itself, on machines prepared with `make setup-firecracker`.
 * **Production / Linux:** Firecracker (`src/runtime/firecracker.rs`) requires a Linux host with `/dev/kvm`, the `firecracker` binary, a guest kernel (`FIRECRACKER_KERNEL_PATH`), and network devices. `make setup-firecracker` provides all of them. The server must never need root: privileged setup belongs in `scripts/setup_network.sh`, whose addresses must match `NetworkSlot` in `src/runtime/network.rs`.
 
+### Rule 4: Leave Nothing Behind
+* Whatever starts, stops or replaces an app's instance must hold its lock (`state.locks.lock(id)`), so no instance is forgotten.
+* Stop instances with `stop_instance()`, which keeps their logs.
+* Anything new that an app occupies (files, images, rows) must be deleted by `delete_app()` in `src/lifecycle.rs`.
+* Never hold uploads or app output in memory without a limit.
+
 ---
 
 ## 2. Makefile Automation
@@ -55,6 +61,7 @@ make test-proxy  # Run proxy cold-start and reaper lifecycle tests
 make lint        # Run cargo fmt check and clippy with -D warnings
 make fmt         # Auto-format all Rust code
 make dev         # Start the database and the mini-paas server locally (port 18080)
+make demo        # Deploy the apps in examples/ to the running server
 make clean       # Run cargo clean and delete /tmp/paas-* and /tmp/test_disk*.ext4
 
 # MicroVMs on Linux
@@ -110,6 +117,8 @@ Do this at the end of the task, not between builds, because the next build has t
 * **`src/transmogrifier.rs`:** Rootless OCI-to-ext4 bootable MicroVM disk generator (`mkfs.ext4 -d`).
 * **`src/proxy.rs`:** Dynamic reverse proxy with automated cold-start handling.
 * **`src/reaper.rs`:** Background scale-to-zero garbage collection daemon.
+* **`src/lifecycle.rs`:** Per-app locks, stopping instances, and deleting apps with everything they occupy.
+* **`src/logs.rs`:** Size-limited buffer and clean-up of app output.
 * **`src/crypto.rs`:** ChaCha20-Poly1305 encryption for environment variable secrets.
 * **`src/db.rs`:** PostgreSQL migrations runner, admin seeding, models, and queries.
 * **`src/state.rs`:** Shared application state (`AppState`) with dependency-injected runtime.
@@ -118,5 +127,6 @@ Do this at the end of the task, not between builds, because the next build has t
 * **`src/panel.rs`:** Server-side rendered dashboard (Askama + HTMX).
 * **`src/build.rs`:** Nixpacks image build automation (a regular module, not a Cargo build script).
 * **`src/archive.rs`:** Secure `tar.zst` upload extraction.
+* **`examples/`:** Small apps for `make demo`. The tests deploy them too.
 * **`migrations/`:** SQLx database migrations.
 * **`templates/`:** Askama HTML templates.

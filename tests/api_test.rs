@@ -1,13 +1,14 @@
 mod common;
 
-use common::{TestApp, Tool, create_archive, missing_tools, node_fixture};
-use mini_paas::runtime::{docker::DockerRuntime, mock::LocalMockRuntime};
-use reqwest::StatusCode;
-use std::{
-    env::{temp_dir, var},
-    fs::{read_to_string, remove_file},
-    path::PathBuf,
+use common::{TestApp, Tool, create_archive, example, missing_tools};
+use mini_paas::lifecycle::delete_app;
+use mini_paas::runtime::{
+    docker::DockerRuntime,
+    firecracker::{disk_path, disks_dir},
+    mock::LocalMockRuntime,
 };
+use reqwest::StatusCode;
+use std::fs::read_to_string;
 
 #[tokio::test]
 async fn test_unauthenticated_deployment() {
@@ -45,8 +46,8 @@ async fn test_full_deployment_pipeline() {
     };
     let host = "api-test.localhost";
     let user = app.create_user(false).await;
-    let package_json = read_to_string(node_fixture().join("package.json")).unwrap();
-    let index_js = read_to_string(node_fixture().join("index.js")).unwrap();
+    let package_json = read_to_string(example("node").join("package.json")).unwrap();
+    let index_js = read_to_string(example("node").join("index.js")).unwrap();
 
     let deploy = app
         .deploy(
@@ -64,17 +65,14 @@ async fn test_full_deployment_pipeline() {
 
     let response = app.visit(host).await;
     let (status, body) = (response.status(), response.text().await.unwrap());
-    app.stop_instance(host).await;
 
-    let image = app.deployment(host).await.unwrap().image_name;
-    let disks = var("FIRECRACKER_DISKS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| temp_dir().join("mini-paas").join("disks"));
-    let disk = disks.join(format!("{image}.ext4"));
+    let deployment = app.deployment(host).await.unwrap();
+    let disk = disk_path(&disks_dir(), &deployment.image_name);
     let disk_created = disk.exists();
-    let _ = remove_file(&disk);
+    delete_app(&app.state, &deployment.id).await.unwrap();
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains("Hello from the dynamically built Node application!"));
+    assert!(body.contains("Hello from Node.js!"));
     assert!(disk_created, "no microVM disk at {}", disk.display());
+    assert!(!disk.exists());
 }

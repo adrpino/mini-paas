@@ -67,10 +67,14 @@ fn save_config(config: &Config) -> io::Result<()> {
 }
 
 /// Loads the saved config. `PAAS_SERVER_URL` overrides the server, and `paas login` saves it.
+/// `PAAS_API_KEY` replaces logging in, for scripts.
 fn load_config() -> Config {
     let mut config = load_saved_config();
     if let Ok(server_url) = std::env::var("PAAS_SERVER_URL") {
         config.server_url = server_url.trim_end_matches('/').to_string();
+    }
+    if let Ok(api_key) = std::env::var("PAAS_API_KEY") {
+        config.api_key = Some(api_key);
     }
     config
 }
@@ -285,7 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             } else {
                 let err = res.text().await?;
-                eprintln!("❌ Deployment failed: {}", err);
+                return Err(format!("Deployment failed: {err}").into());
             }
         }
     }

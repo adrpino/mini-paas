@@ -32,6 +32,7 @@ A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full 
 * **The Image Transmogrifier (`src/transmogrifier.rs`):** Automatically converts OCI/Docker images into bootable `ext4` MicroVM disks, without root, using `mkfs.ext4 -d` and a generated init script (`src/runtime/guest.rs`).
 * **MicroVM Networking (`src/runtime/network.rs`):** One pre-created TAP device and private `/30` subnet (`10.231.0.0/16`) per microVM, so the server needs no root. Guests reach the internet, but not each other, the host or the local network.
 * **Dynamic Routing & Scale-to-Zero (`src/proxy.rs` & `src/reaper.rs`):** Subdomain-based proxying with automatic cold-starts on incoming requests and automatic teardown of idle instances.
+* **App Logs:** The dashboard shows what each app prints, live, and keeps the output of its last stopped instance (64 KB each), so you can see why it crashed.
 * **Zero-Config Builds (Nixpacks):** Automated language and runtime detection (Node.js, Python, Rust, Go, etc.) without requiring Dockerfiles.
 * **Military-Grade Secret Encryption (`src/crypto.rs`):** Environment variables encrypted at rest with **ChaCha20-Poly1305** and protected in RAM with zeroizing `SecretString`.
 * **Developer CLI (`paas`):** Terminal client to initialize projects, synchronize `.env` variables, and deploy code in one command.
@@ -61,6 +62,12 @@ make dev
 This starts PostgreSQL in Docker, then the server, which sets up the database and admin user. The dashboard is at `http://localhost:18080/panel`. Unless configured otherwise, the admin login is `admin@example.com` / `admin`, and only your own computer can connect.
 
 The `make` commands use port 18080 for the server and 55439 for PostgreSQL, and run apps in microVMs if the machine is [prepared for them](#running-apps-in-microvms-linux), otherwise in Docker. To change any of this, export the variables below or put them in `.env`.
+
+To see some apps running, deploy the Node.js, Python and static site examples from `examples/` in another terminal:
+```bash
+make demo
+```
+Then open `http://node.localhost:18080`, `http://python.localhost:18080` and `http://static.localhost:18080`.
 
 ### 2. Environment Configuration
 Create a `.env` file (optional, sensible defaults provided):
@@ -100,6 +107,7 @@ make test-proxy    # Run proxy cold-start and reaper lifecycle tests
 make lint          # Run cargo fmt check and clippy (-D warnings)
 make fmt           # Auto-format all Rust code
 make dev           # Start the database and the server
+make demo          # Deploy the apps in examples/ to the running server
 make clean         # Remove build artifacts and temporary disks
 
 # MicroVMs
@@ -143,6 +151,12 @@ paas deploy
 
 Access your application live at `http://my-app.localhost:18080`!
 
+Apps must listen on the port in the `PORT` environment variable, which is always 3000. If yours does not start, open its **Logs** in the dashboard.
+
+Scripts can set `PAAS_API_KEY` instead of running `paas login`.
+
+Deleting an app in the dashboard also deletes its image, build cache, microVM disk, secrets and logs.
+
 ---
 
 ## Running Apps in MicroVMs (Linux)
@@ -177,6 +191,8 @@ mini-paas/
 │   ├── lib.rs               # Library root exposing core modules
 │   ├── proxy.rs             # Reverse proxy, health prober & cold-start routing
 │   ├── reaper.rs            # Scale-to-zero background garbage collector
+│   ├── lifecycle.rs         # Stopping and deleting apps without leftovers
+│   ├── logs.rs              # Size-limited app output
 │   ├── transmogrifier.rs    # Rootless OCI-to-ext4 disk generator (mkfs.ext4 -d)
 │   ├── crypto.rs            # ChaCha20-Poly1305 encryption & hex encoding
 │   ├── db.rs                # PostgreSQL migrations, models & queries
@@ -194,11 +210,13 @@ mini-paas/
 │   │   └── docker.rs        # Bollard-based Docker runtime engine
 │   └── bin/
 │       └── cli.rs           # Developer CLI implementation (`paas`)
+├── examples/                # Small apps for `make demo`, also used by the tests
 ├── migrations/              # SQLx database migrations
 ├── templates/               # Server-side Askama HTML templates
 ├── tests/                   # Integration tests and shared harness (tests/common)
 ├── scripts/
 │   ├── setup_firecracker.sh # Prepares a Linux host for microVMs
+│   ├── demo.sh              # Deploys the examples (`make demo`)
 │   ├── setup_network.sh     # Creates microVM network devices and firewall rules
 │   └── setup_lima.sh        # One-click Lima KVM provisioner for Apple Silicon
 ├── firecracker_migration.md # Architectural blueprint & migration roadmap

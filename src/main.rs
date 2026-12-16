@@ -95,7 +95,7 @@ async fn main() {
     }
 
     // Launch the background Garbage Collector
-    start_reaper(state.db.clone(), state.runtime.clone());
+    start_reaper(state.clone());
     println!("🧹 Reaper initialized. Monitoring for idle containers...");
 
     let app = build_router(state);

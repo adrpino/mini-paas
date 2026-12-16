@@ -1,11 +1,21 @@
 mod common;
 
 use async_trait::async_trait;
-use axum::{Router, response::Redirect, routing::get};
-use common::{TestApp, Tool, missing_tools, node_fixture};
+use axum::{
+    Router,
+    body::HttpBody,
+    extract::Request,
+    response::Redirect,
+    routing::{any, get},
+    serve,
+};
+use common::{TestApp, Tool, example, missing_tools};
 use mini_paas::{
     build::build_image,
+    crypto::encrypt_secret,
+    db::{add_env_var, get_instance_logs},
     error::AppError,
+    lifecycle::delete_app,
     proxy::{extract_subdomain, wait_for_http},
     reaper::reap_idle_deployments,
     runtime::{AppRuntime, docker::DockerRuntime, mock::LocalMockRuntime},
@@ -13,12 +23,19 @@ use mini_paas::{
 use reqwest::{Client, Response, StatusCode};
 use sqlx::{PgPool, query};
 use std::{
+    future::poll_fn,
     net::SocketAddr,
-    sync::atomic::{AtomicUsize, Ordering},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
+    io::{AsyncReadExt, AsyncWriteExt},
+    join,
+    net::{TcpListener, TcpStream},
     spawn,
     time::{sleep, timeout},
 };
@@ -94,9 +111,7 @@ async fn test_cold_start_reap_and_rewake_cycle() {
     // The warm hit refreshes last_accessed_at in the background; wait for it before overriding it
     sleep(Duration::from_millis(200)).await;
     make_idle(&app.db.pool).await;
-    let reaped = reap_idle_deployments(&app.db.pool, app.runtime.as_ref(), 5)
-        .await
-        .unwrap();
+    let reaped = reap_idle_deployments(&app.state, 5).await.unwrap();
     assert_eq!(reaped, 1);
     assert_eq!(app.runtime.active_instances_count().await, 0);
     let sleeping = app.deployment(host).await.unwrap();
@@ -185,9 +200,7 @@ async fn test_reaper_only_stops_idle_scale_to_zero_apps() {
     app.visit(host).await;
 
     // Recently used
-    let reaped = reap_idle_deployments(&app.db.pool, app.runtime.as_ref(), 5)
-        .await
-        .unwrap();
+    let reaped = reap_idle_deployments(&app.state, 5).await.unwrap();
     assert_eq!(reaped, 0);
 
     // Idle, but opted out of scale-to-zero
@@ -196,9 +209,7 @@ async fn test_reaper_only_stops_idle_scale_to_zero_apps() {
         .execute(&app.db.pool)
         .await
         .unwrap();
-    let reaped = reap_idle_deployments(&app.db.pool, app.runtime.as_ref(), 5)
-        .await
-        .unwrap();
+    let reaped = reap_idle_deployments(&app.state, 5).await.unwrap();
     assert_eq!(reaped, 0);
     assert_eq!(app.runtime.active_instances_count().await, 1);
 }
@@ -228,6 +239,10 @@ impl AppRuntime for UnresponsiveRuntime {
         self.running.fetch_sub(1, Ordering::SeqCst);
         Ok(())
     }
+
+    async fn logs(&self, _instance_id: &str) -> Option<String> {
+        Some("why it failed".to_string())
+    }
 }
 
 #[tokio::test]
@@ -236,9 +251,11 @@ async fn test_failed_cold_start_stops_the_instance() {
         return;
     };
     let host = "unresponsive.localhost";
-    app.insert_sleeping_app(None, host, "img").await;
+    let id = app.insert_sleeping_app(None, host, "img").await;
     assert!(app.visit(host).await.status().is_server_error());
     assert_eq!(app.runtime.running.load(Ordering::SeqCst), 0);
+    let logs = get_instance_logs(&app.db.pool, &id).await.unwrap();
+    assert_eq!(logs.unwrap().content, "why it failed");
 }
 
 #[tokio::test]
@@ -297,7 +314,7 @@ async fn test_cold_start_of_nixpacks_image_in_docker() {
         return;
     };
     let image = "test_proxy_fixture_app";
-    build_image(&node_fixture(), image).await.unwrap();
+    build_image(&example("node"), image).await.unwrap();
     let host = "test-app.localhost";
     app.insert_sleeping_app(None, host, image).await;
 
@@ -306,5 +323,155 @@ async fn test_cold_start_of_nixpacks_image_in_docker() {
     app.stop_instance(host).await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains("Hello from the dynamically built Node application!"));
+    assert!(body.contains("Hello from Node.js!"));
+}
+
+/// Runs a server that reports how it was started and what it receives.
+#[derive(Default)]
+struct EchoRuntime {
+    env_vars: Mutex<Vec<String>>,
+    received: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AppRuntime for EchoRuntime {
+    async fn start_app(
+        &self,
+        _image_name: &str,
+        _container_port: &str,
+        _memory_limit_mb: i64,
+        env_vars: Vec<String>,
+    ) -> Result<(String, SocketAddr), AppError> {
+        *self.env_vars.lock().unwrap() = env_vars;
+        let received = self.received.clone();
+        let router = Router::new().fallback(any(move |request: Request| async move {
+            let has_length = request.headers().contains_key("content-length");
+            let chunked = request.headers().contains_key("transfer-encoding");
+            let mut body = request.into_body();
+            while let Some(Ok(frame)) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+                let length = frame.into_data().map_or(0, |data| data.len());
+                received.fetch_add(length, Ordering::SeqCst);
+            }
+            format!("length={has_length} chunked={chunked}")
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        spawn(async move { serve(listener, router).await.unwrap() });
+        Ok(("echo".to_string(), address))
+    }
+
+    async fn stop_app(&self, _instance_id: &str) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_apps_are_told_which_port_to_use() {
+    let Some(app) = TestApp::start(EchoRuntime::default()).await else {
+        return;
+    };
+    let host = "port.localhost";
+    let id = app.insert_sleeping_app(None, host, "img").await;
+    for (name, value) in [("PORT", "80"), ("PORTAL", "x")] {
+        let (secret, nonce) = encrypt_secret(&app.state.master_key, value).unwrap();
+        add_env_var(&app.db.pool, &id, name, &secret, &nonce)
+            .await
+            .unwrap();
+    }
+    assert_eq!(app.visit(host).await.status(), StatusCode::OK);
+    assert_eq!(
+        *app.runtime.env_vars.lock().unwrap(),
+        ["PORTAL=x", "PORT=3000"]
+    );
+}
+
+#[tokio::test]
+async fn test_uploads_are_streamed_to_the_app() {
+    let Some(app) = TestApp::start(EchoRuntime::default()).await else {
+        return;
+    };
+    let host = "upload.localhost";
+    app.insert_sleeping_app(None, host, "img").await;
+    // A request without a body must not turn into one with a body
+    let visit = app.visit(host).await.text().await.unwrap();
+    assert_eq!(visit, "length=false chunked=false");
+
+    let mut client = TcpStream::connect(app.addr).await.unwrap();
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: {host}\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(b"first").await.unwrap();
+    let first_half_arrives = async {
+        while app.runtime.received.load(Ordering::SeqCst) < 5 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), first_half_arrives)
+        .await
+        .expect("the proxy waited for the whole upload");
+
+    client.write_all(b"other").await.unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    assert!(response.contains("length=true chunked=false"), "{response}");
+    assert_eq!(app.runtime.received.load(Ordering::SeqCst), 10);
+}
+
+/// Takes a moment to boot.
+#[derive(Default)]
+struct SlowRuntime(LocalMockRuntime);
+
+#[async_trait]
+impl AppRuntime for SlowRuntime {
+    async fn start_app(
+        &self,
+        image_name: &str,
+        container_port: &str,
+        memory_limit_mb: i64,
+        env_vars: Vec<String>,
+    ) -> Result<(String, SocketAddr), AppError> {
+        sleep(Duration::from_millis(500)).await;
+        self.0
+            .start_app(image_name, container_port, memory_limit_mb, env_vars)
+            .await
+    }
+
+    async fn stop_app(&self, instance_id: &str) -> Result<(), AppError> {
+        self.0.stop_app(instance_id).await
+    }
+}
+
+#[tokio::test]
+async fn test_app_deleted_while_it_boots_leaves_no_instance() {
+    let Some(app) = TestApp::start(SlowRuntime::default()).await else {
+        return;
+    };
+    let host = "deleted.localhost";
+    let id = app.insert_sleeping_app(None, host, "img").await;
+    join!(app.visit(host), async {
+        sleep(Duration::from_millis(200)).await;
+        delete_app(&app.state, &id).await.unwrap();
+    });
+    assert!(app.deployment(host).await.is_none());
+    assert_eq!(app.runtime.0.active_instances_count().await, 0);
+}
+
+#[tokio::test]
+async fn test_readiness_check_works_with_one_connection_at_a_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    spawn(async move {
+        loop {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            // Like Python's http.server: nobody else is served until this one is done
+            if connection.read(&mut [0; 1024]).await.unwrap_or(0) > 0 {
+                let response = b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+                connection.write_all(response).await.unwrap();
+            }
+        }
+    });
+    wait_for_http(&Client::new(), address, Duration::from_secs(2))
+        .await
+        .unwrap();
 }

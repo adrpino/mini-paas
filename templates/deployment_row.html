@@ -16,7 +16,7 @@
             -
         {% endif %}
     </td>
-    <td>{{ dep.memory_limit_mb.unwrap_or(128) }} MB</td>
+    <td style="white-space: nowrap;">{{ dep.memory_limit_mb.unwrap_or(128) }} MB</td>
     <td style="font-size: 0.875rem; color: var(--text-muted);">
         {% if let Some(dt) = dep.last_accessed_at %}
             {{ dt.format(time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]")).unwrap() }}
@@ -24,7 +24,9 @@
             Never
         {% endif %}
     </td>
-    <td class="actions">
+    <td>
+        <div class="actions">
+        <a href="/panel/deployments/{{ dep.id }}/logs" class="btn" style="background-color: white; border: 1px solid var(--border); text-decoration: none; color: var(--text-main);">Logs</a>
         <a href="/panel/deployments/{{ dep.id }}/secrets" class="btn" style="background-color: white; border: 1px solid var(--border); text-decoration: none; color: var(--text-main);">Secrets</a>
         {% if dep.status == "RUNNING" %}
         <form hx-post="/panel/deployments/{{ dep.id }}/stop" hx-target="#deployment-{{ dep.id }}" hx-swap="outerHTML">
@@ -35,5 +37,6 @@
         <form hx-post="/panel/deployments/{{ dep.id }}/delete" hx-target="#deployment-{{ dep.id }}" hx-swap="delete" hx-confirm="Are you sure you want to completely delete this deployment?">
             <button type="submit" class="btn btn-danger">Delete</button>
         </form>
+        </div>
     </td>
 </tr>
