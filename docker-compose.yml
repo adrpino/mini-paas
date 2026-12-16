@@ -11,7 +11,11 @@ services:
       POSTGRES_DB: paas_state
       PGDATA: /var/lib/postgresql/data
     ports:
-      - "${PAAS_DB_PORT:-5432}:5432"
+      - "127.0.0.1:${PAAS_DB_PORT:-5432}:5432"
+    healthcheck:
+      test: pg_isready -h localhost -U paas_admin -d paas_state
+      interval: 1s
+      retries: 60
     volumes:
       - paas-db-data:/var/lib/postgresql
 

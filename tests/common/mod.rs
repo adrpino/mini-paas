@@ -20,7 +20,7 @@ use reqwest::{Client, RequestBuilder, Response, redirect::Policy};
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use sqlx::{
-    Connection, Error as SqlxError, PgConnection, PgPool,
+    ConnectOptions, Connection, Error as SqlxError, PgConnection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::{
@@ -174,6 +174,14 @@ impl TestDb {
         let db = Self { pool, name, server };
         run_migrations(&db.pool).await.unwrap();
         Some(db)
+    }
+
+    pub fn url(&self) -> String {
+        self.server
+            .clone()
+            .database(&self.name)
+            .to_url_lossy()
+            .to_string()
     }
 }
 

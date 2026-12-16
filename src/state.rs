@@ -25,6 +25,9 @@ pub fn database_url() -> String {
 /// Outcome of a cold start, shared by every request that waits for it: the address or an error message.
 pub type ColdStart = Arc<OnceCell<Result<SocketAddr, String>>>;
 
+/// Development default. It is in the public repository, so it protects nothing.
+pub const PUBLIC_MASTER_KEY: &str = "01234567890123456789012345678901";
+
 /// The shared state passed to all Axum routes.
 pub struct AppState {
     pub http_client: Client,
@@ -37,8 +40,8 @@ pub struct AppState {
 
 impl AppState {
     pub async fn new() -> Result<Self, AppError> {
-        let master_key_str = std::env::var("PAAS_MASTER_KEY")
-            .unwrap_or_else(|_| "01234567890123456789012345678901".to_string()); // Default for local dev
+        let master_key_str =
+            std::env::var("PAAS_MASTER_KEY").unwrap_or_else(|_| PUBLIC_MASTER_KEY.to_string());
 
         if master_key_str.len() != 32 {
             return Err(AppError("PAAS_MASTER_KEY must be exactly 32 bytes".into()));
