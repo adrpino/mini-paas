@@ -1,10 +1,13 @@
 use crate::error::AppError;
 use argon2::{
     Argon2,
-    password_hash::{PasswordHasher, SaltString, rand_core::OsRng},
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
 use sqlx::PgPool;
 use time::OffsetDateTime;
+
+/// The default admin password and the ones this repository's documentation has used as examples.
+const PUBLIC_PASSWORDS: [&str; 3] = ["admin", "supersecretpassword", "secure-password"];
 
 pub async fn run_migrations(pool: &PgPool) -> Result<(), AppError> {
     println!("🔄 Running database migrations...");
@@ -47,6 +50,30 @@ pub async fn seed_admin(pool: &PgPool) -> Result<(), AppError> {
 
     println!("👤 Admin user ensured: {}", admin_email);
     Ok(())
+}
+
+/// Finds an admin account whose password is public. Looks at the stored accounts, because changing
+/// `ADMIN_EMAIL` leaves the previous admin in place.
+pub async fn find_admin_with_public_password(pool: &PgPool) -> Result<Option<String>, AppError> {
+    let admins = sqlx::query_as::<_, (String, String)>(
+        "SELECT email, password_hash FROM users WHERE is_admin ORDER BY email",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError(e.to_string()))?;
+
+    Ok(admins
+        .into_iter()
+        .find(|(_, hash)| {
+            PasswordHash::new(hash).is_ok_and(|hash| {
+                PUBLIC_PASSWORDS.iter().any(|password| {
+                    Argon2::default()
+                        .verify_password(password.as_bytes(), &hash)
+                        .is_ok()
+                })
+            })
+        })
+        .map(|(email, _)| email))
 }
 
 #[allow(dead_code)]

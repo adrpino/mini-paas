@@ -56,29 +56,27 @@ A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full 
 
 ### 1. Start Database & Run Migrations
 ```bash
-# Start local PostgreSQL container in background
-make up
-
-# Run the server (migrations and admin user are seeded automatically)
 make dev
 ```
-The server listens on `http://0.0.0.0:8080`, with the dashboard at `/panel`. Unless configured otherwise, the admin login is `admin@example.com` / `admin`. If a port is taken, export `PAAS_PORT` (server) or `PAAS_DB_PORT` (PostgreSQL container) before running the `make` commands:
-```bash
-export PAAS_PORT=9090 PAAS_DB_PORT=5433
-```
+This starts PostgreSQL in Docker, then the server, which sets up the database and admin user. The dashboard is at `http://localhost:18080/panel`. Unless configured otherwise, the admin login is `admin@example.com` / `admin`, and only your own computer can connect.
+
+The `make` commands use port 18080 for the server and 55439 for PostgreSQL, and run apps in microVMs if the machine is [prepared for them](#running-apps-in-microvms-linux), otherwise in Docker. To change any of this, export the variables below or put them in `.env`.
 
 ### 2. Environment Configuration
 Create a `.env` file (optional, sensible defaults provided):
 ```env
-PAAS_PORT=8080
-PAAS_DB_PORT=5432     # Used by docker-compose and the default DATABASE_URL
+PAAS_PORT=18080
+PAAS_DB_PORT=55439    # Used by docker-compose and the default DATABASE_URL
 # DATABASE_URL=postgres://user:password@host:5432/db  # Only for another database
-PAAS_MASTER_KEY=01234567890123456789012345678901
+# PAAS_HOST=0.0.0.0   # Let other computers connect, see below
+# PAAS_MASTER_KEY=    # Encrypts app secrets. Changing it makes stored secrets unreadable
 PAAS_RUNTIME=docker  # Options: docker, mock (fake responses, no Docker needed), firecracker (Linux with KVM)
 ADMIN_EMAIL=admin@example.com
-ADMIN_PASSWORD=secure-password
+# ADMIN_PASSWORD=     # Applied every time the server starts
 ```
 The server and docker-compose read this file; the tests only read exported variables.
+
+**Letting other computers connect:** set `PAAS_HOST=0.0.0.0`, a private `ADMIN_PASSWORD`, and a `PAAS_MASTER_KEY` from `openssl rand -hex 16`. The server refuses to start with the public defaults on such an address. It cannot tell when a reverse proxy such as Caddy on the same machine makes it public, so set them in that case too.
 
 ---
 
@@ -101,6 +99,7 @@ make test-net      # Run microVM networking and IP allocation tests
 make test-proxy    # Run proxy cold-start and reaper lifecycle tests
 make lint          # Run cargo fmt check and clippy (-D warnings)
 make fmt           # Auto-format all Rust code
+make dev           # Start the database and the server
 make clean         # Remove build artifacts and temporary disks
 
 # MicroVMs
@@ -124,14 +123,9 @@ sudo cp target/release/paas /usr/local/bin/
 ```
 
 ### 2. Authenticate
-Generate an API key from the Web Dashboard at `http://localhost:8080/panel`:
+Generate an API key from the Web Dashboard at `http://localhost:18080/panel`, then log in. The server address is remembered:
 ```bash
-paas login
-```
-
-If the server is not on `http://localhost:8080`, set its address once when logging in:
-```bash
-PAAS_SERVER_URL=http://localhost:9090 paas login
+PAAS_SERVER_URL=http://localhost:18080 paas login
 ```
 
 ### 3. Initialize & Deploy an App
@@ -147,7 +141,7 @@ paas env-push
 paas deploy
 ```
 
-Access your application live at `http://my-app.localhost:8080`!
+Access your application live at `http://my-app.localhost:18080`!
 
 ---
 
@@ -159,9 +153,9 @@ make setup-firecracker
 ```
 This installs Firecracker and a guest kernel, adds you to the `kvm` group (log in again afterwards), and installs a service that creates the network devices and firewall rules at every boot. Then start the server as your normal user:
 ```bash
-PAAS_RUNTIME=firecracker FIRECRACKER_DISKS_DIR=$HOME/.mini-paas/disks make dev
+make dev
 ```
-Apps deployed while running on Docker work too, as long as their disk is still in `FIRECRACKER_DISKS_DIR`. It defaults to a folder in `/tmp`, which is usually emptied on reboot; apps then have to be deployed again.
+Apps deployed while running on Docker work too, as long as their disk is still in `FIRECRACKER_DISKS_DIR`. With `make dev` that is `~/.mini-paas/disks`. If you run the server another way, set it, because it defaults to a folder in `/tmp` that is usually emptied on reboot.
 
 **Good to know**
 * Up to 32 microVMs run at once. For more, run `sudo PAAS_TAP_COUNT=100 scripts/setup_firecracker.sh`.

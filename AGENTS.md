@@ -30,7 +30,7 @@ This document establishes development conventions, architectural rules, and codi
 * **macOS vs. Linux:** Never write code that assumes native Linux hypervisor/KVM access on development laptops.
 * **Runtime Abstraction:** All container and microVM execution logic must adhere to the `AppRuntime` trait in `src/runtime/mod.rs`.
 * **Local Testing:** Unit and proxy tests should leverage `LocalMockRuntime` (`src/runtime/mock.rs`) for sub-second, zero-dependency testing without Docker or KVM.
-* **Engine Selection:** The runtime is chosen by the `PAAS_RUNTIME` env var (`mock`, `docker`, or `firecracker`) in `src/state.rs`. It defaults to `docker`; Firecracker is opt-in and is never auto-detected.
+* **Engine Selection:** The runtime is chosen by the `PAAS_RUNTIME` env var (`mock`, `docker`, or `firecracker`) in `src/state.rs`. The server defaults to `docker` and never auto-detects. Only the Makefile picks Firecracker by itself, on machines prepared with `make setup-firecracker`.
 * **Production / Linux:** Firecracker (`src/runtime/firecracker.rs`) requires a Linux host with `/dev/kvm`, the `firecracker` binary, a guest kernel (`FIRECRACKER_KERNEL_PATH`), and network devices. `make setup-firecracker` provides all of them. The server must never need root: privileged setup belongs in `scripts/setup_network.sh`, whose addresses must match `NetworkSlot` in `src/runtime/network.rs`.
 
 ---
@@ -54,7 +54,7 @@ make test-net    # Run microVM networking and IP allocation tests
 make test-proxy  # Run proxy cold-start and reaper lifecycle tests
 make lint        # Run cargo fmt check and clippy with -D warnings
 make fmt         # Auto-format all Rust code
-make dev         # Start the mini-paas router server locally
+make dev         # Start the database and the mini-paas server locally (port 18080)
 make clean       # Run cargo clean and delete /tmp/paas-* and /tmp/test_disk*.ext4
 
 # MicroVMs on Linux
@@ -79,7 +79,7 @@ make lint && make test
 
 ### Integration Tests
 * **Use the harness in `tests/common/mod.rs`.** `TestApp::start(runtime)` serves the real `build_router()` on a random port with a private database that is dropped afterwards. Do not assemble routers or databases by hand in tests.
-* **Declare optional tools.** Start a test with `missing_tools(&[Tool::Docker, ...])` or `missing_image(...)` so it skips with a message where a tool is missing (e.g. KVM on macOS). Tests that use `TestApp` skip when PostgreSQL is not running; start it with `make up` (export `PAAS_DB_PORT` first if 5432 is taken).
+* **Declare optional tools.** Start a test with `missing_tools(&[Tool::Docker, ...])` or `missing_image(...)` so it skips with a message where a tool is missing (e.g. KVM on macOS). Tests that use `TestApp` skip when PostgreSQL is not running; start it with `make up` (`make` uses port 55439; plain `cargo test` expects 5432 unless `PAAS_DB_PORT` is exported).
 * **A green run may contain skips.** Look for `⚠️ Skipping test` in the output, or set `PAAS_TEST_STRICT=1` to turn skips into failures. CI (`.github/workflows/ci.yml`) does this on Linux; its macOS job allows skips.
 * **Real microVM tests** all live in `tests/firecracker_lifecycle_test.rs` and share one `NetworkPool`; in separate files or pools they would compete for network devices.
 * **Known bugs** are `#[ignore]`d tests with the reason. Reproduce them with `cargo test -- --ignored`, and remove the attribute when fixing one.
@@ -97,7 +97,7 @@ Do this at the end of the task, not between builds, because the next build has t
 
 ## 4. Project Architecture
 
-* **`src/main.rs`:** Server entry point: startup migrations, admin seeding, reaper, and listener.
+* **`src/main.rs`:** Server entry point: startup migrations, admin seeding, reaper, and listener. Refuses non-local addresses (`PAAS_HOST`) while a password or key from this repository is in use.
 * **`src/lib.rs`:** Library root used by the server binary and the integration tests.
 * **`src/router.rs`:** `build_router()`, the complete route table (dashboard, API, proxy).
 * **`src/bin/cli.rs`:** Developer CLI (`paas`).

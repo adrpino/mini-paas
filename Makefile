@@ -1,3 +1,12 @@
+# Settings: exported variables win, then .env, then these defaults
+dotenv = $(shell sed -n 's/^$(1)=//p' .env 2>/dev/null | sed 's/[[:space:]].*//' | tr -d "\"'")
+PAAS_PORT ?= $(or $(call dotenv,PAAS_PORT),18080)
+PAAS_DB_PORT ?= $(or $(call dotenv,PAAS_DB_PORT),55439)
+FIRECRACKER_DISKS_DIR ?= $(or $(call dotenv,FIRECRACKER_DISKS_DIR),$(HOME)/.mini-paas/disks)
+# Use microVMs if this machine was prepared with `make setup-firecracker`, otherwise Docker
+PAAS_RUNTIME ?= $(or $(call dotenv,PAAS_RUNTIME),$(if $(wildcard /sys/class/net/paas-tap0),firecracker,docker))
+export PAAS_PORT PAAS_DB_PORT FIRECRACKER_DISKS_DIR PAAS_RUNTIME
+
 .PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc test-net test-proxy lint fmt dev clean setup-firecracker vm-up vm-down vm-shell vm-provision
 
 # Default target
@@ -20,21 +29,21 @@ help:
 	@echo "  make vm-shell     - Open shell inside local Lima development VM"
 	@echo "  make lint         - Run cargo fmt check and clippy with -D warnings"
 	@echo "  make fmt          - Format all Rust code"
-	@echo "  make dev          - Run the mini-paas server locally"
+	@echo "  make dev          - Start the database and run the mini-paas server locally"
 	@echo "  make clean        - Clean target/ artifacts and temporary disk files"
 
 up: db-up
 down: db-down
 
 db-up:
-	docker compose up -d db
+	docker compose up -d --wait db
 
 db-down:
 	docker compose down
 
 db-reset:
 	docker compose down -v
-	docker compose up -d db
+	docker compose up -d --wait db
 
 setup-firecracker:
 	sudo scripts/setup_firecracker.sh
@@ -77,7 +86,9 @@ lint:
 fmt:
 	cargo fmt
 
-dev:
+# A DATABASE_URL means you bring your own database
+dev: $(if $(or $(DATABASE_URL),$(call dotenv,DATABASE_URL)),,db-up)
+	@echo "Dashboard: http://localhost:$(PAAS_PORT)/panel (apps run in $(PAAS_RUNTIME))"
 	cargo run --bin mini-paas
 
 clean:
