@@ -53,7 +53,7 @@ pub async fn reap_idle_deployments(
 
             // 3. Update the database state to SLEEPING
             let update_query =
-                "UPDATE deployments SET status = 'SLEEPING', internal_port = NULL WHERE id = $1";
+                "UPDATE deployments SET status = 'SLEEPING', address = NULL WHERE id = $1";
             if let Err(e) = sqlx::query(update_query).bind(&app_id).execute(db).await {
                 println!(
                     "⚠️ [REAPER] Failed to update DB state for app {}: {}",

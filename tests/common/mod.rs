@@ -12,7 +12,7 @@ use mini_paas::{
     crypto::encode_hex,
     db::{Deployment, create_api_key, run_migrations},
     router::build_router,
-    runtime::{AppRuntime, firecracker::find_firecracker_binary},
+    runtime::{AppRuntime, firecracker::find_firecracker_binary, network::NetworkPool},
     state::{AppState, database_url},
     transmogrifier::find_mkfs_binary,
 };
@@ -59,7 +59,7 @@ pub enum Tool {
     Mkfs,
     /// `/dev/kvm`, which only exists on Linux.
     Kvm,
-    /// A `firecracker` binary and a guest kernel.
+    /// A `firecracker` binary, a guest kernel and a free network device.
     Firecracker,
 }
 
@@ -74,7 +74,11 @@ impl Tool {
                 .write(true)
                 .open("/dev/kvm")
                 .is_ok(),
-            Self::Firecracker => find_firecracker_binary().is_ok() && kernel_path().is_file(),
+            Self::Firecracker => {
+                find_firecracker_binary().is_ok()
+                    && kernel_path().is_file()
+                    && NetworkPool::default().lease().is_ok()
+            }
         }
     }
 }

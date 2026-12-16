@@ -1,36 +1,27 @@
 mod common;
 
-use axum::{Router, http::StatusCode, routing::any};
-use common::{Tool, kernel_path, missing_image, missing_tools, write_script};
+use common::{
+    TestApp, Tool, command_succeeds, kernel_path, missing_image, missing_tools, node_fixture,
+};
+use mini_paas::proxy::wait_for_http;
+use mini_paas::reaper::reap_idle_deployments;
 use mini_paas::runtime::AppRuntime;
 use mini_paas::runtime::firecracker::{
-    FirecrackerRuntime, find_firecracker_binary, format_kernel_boot_args, is_kvm_available,
-    sanitize_disk_name,
+    FirecrackerRuntime, find_firecracker_binary, is_kvm_available, sanitize_disk_name,
 };
-use mini_paas::runtime::network::NetworkMode;
+use mini_paas::runtime::network::NetworkPool;
 use mini_paas::transmogrifier::transmogrify_docker_image;
-use reqwest::get;
-use std::fs::write;
+use reqwest::{Client, StatusCode, get};
+use sqlx::query;
+use std::env::set_var;
+use std::fs::{read_dir, read_to_string, write};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
-use tempfile::tempdir;
-use tokio::net::{TcpListener, UnixListener, UnixStream};
-use tokio::time::sleep;
-
-#[test]
-fn test_pure_format_kernel_boot_args() {
-    let base = "console=ttyS0 reboot=k panic=1";
-    let envs = vec![
-        "NODE_ENV=production".to_string(),
-        "PORT=8080".to_string(),
-        "   ".to_string(), // should ignore empty
-    ];
-    let res = format_kernel_boot_args(base, &envs);
-    assert_eq!(
-        res,
-        "console=ttyS0 reboot=k panic=1 NODE_ENV=production PORT=8080"
-    );
-}
+use tempfile::{TempDir, tempdir};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{sleep, timeout};
 
 #[test]
 fn test_pure_sanitize_disk_name() {
@@ -49,19 +40,6 @@ fn test_pure_sanitize_disk_name() {
     );
 }
 
-#[test]
-fn test_format_kernel_boot_args_edge_cases() {
-    let base = "console=ttyS0";
-    let envs = vec![
-        "KEY=VAL".to_string(),
-        "".to_string(),
-        "   ".to_string(),
-        "URL=http://127.0.0.1:8080/api".to_string(),
-    ];
-    let res = format_kernel_boot_args(base, &envs);
-    assert_eq!(res, "console=ttyS0 KEY=VAL URL=http://127.0.0.1:8080/api");
-}
-
 #[tokio::test]
 async fn test_firecracker_missing_disk_returns_clear_error() {
     let temp = tempdir().unwrap();
@@ -70,14 +48,8 @@ async fn test_firecracker_missing_disk_returns_clear_error() {
     let disks = temp.path().join("disks");
     let sockets = temp.path().join("sockets");
 
-    let runtime = FirecrackerRuntime::with_config(
-        fc_bin,
-        kernel,
-        disks,
-        sockets,
-        NetworkMode::UserSpaceSlirp,
-    )
-    .unwrap();
+    let runtime =
+        FirecrackerRuntime::with_config(fc_bin, kernel, disks, sockets, NETWORK.clone()).unwrap();
 
     // If KVM is available, this should fail because the disk file does not exist
     if is_kvm_available() {
@@ -103,7 +75,7 @@ fn test_firecracker_runtime_directory_creation() {
         kernel,
         disks.clone(),
         sockets.clone(),
-        NetworkMode::UserSpaceSlirp,
+        NETWORK.clone(),
     );
     assert!(
         runtime.is_ok(),
@@ -127,14 +99,8 @@ async fn test_firecracker_start_fails_gracefully_when_kvm_missing() {
     let disks = temp.path().join("disks");
     let sockets = temp.path().join("sockets");
 
-    let runtime = FirecrackerRuntime::with_config(
-        fc_bin,
-        kernel,
-        disks,
-        sockets,
-        NetworkMode::UserSpaceSlirp,
-    )
-    .unwrap();
+    let runtime =
+        FirecrackerRuntime::with_config(fc_bin, kernel, disks, sockets, NETWORK.clone()).unwrap();
 
     let result = runtime.start_app("my-app", "3000/tcp", 128, vec![]).await;
     assert!(
@@ -150,98 +116,242 @@ async fn test_firecracker_start_fails_gracefully_when_kvm_missing() {
     );
 }
 
-/// Boots an app image the way a deploy does and checks that the guest is still alive afterwards.
-/// A guest that panics makes Firecracker exit, which closes its API socket.
-async fn assert_app_image_boots(network_mode: NetworkMode) {
-    let image = "alpine:latest";
-    if missing_tools(&[Tool::Docker, Tool::Mkfs, Tool::Kvm, Tool::Firecracker])
-        || missing_image(image)
-    {
-        return;
-    }
+/// Shared by all tests, as by all apps of a server, so no two microVMs pick the same device.
+static NETWORK: LazyLock<NetworkPool> = LazyLock::new(NetworkPool::default);
+
+/// Every test that boots real microVMs lives in this file. Test binaries run one at a time, so
+/// they never compete for network devices with another process.
+fn missing_microvm_tools() -> bool {
+    missing_tools(&[Tool::Docker, Tool::Mkfs, Tool::Kvm, Tool::Firecracker])
+}
+
+/// Runtime with its own directories, which are deleted with the returned value.
+fn microvm_runtime() -> (TempDir, FirecrackerRuntime) {
     let temp = tempdir().unwrap();
-    let disks = temp.path().join("disks");
-    let sockets = temp.path().join("sockets");
     let runtime = FirecrackerRuntime::with_config(
         find_firecracker_binary().unwrap(),
         kernel_path(),
-        disks.clone(),
-        sockets.clone(),
-        network_mode,
+        temp.path().join("disks"),
+        temp.path().join("sockets"),
+        NETWORK.clone(),
     )
     .unwrap();
-    let disk = disks.join(format!("{}.ext4", sanitize_disk_name(image)));
-    transmogrify_docker_image(image, &disk).await.unwrap();
+    (temp, runtime)
+}
 
+async fn create_disk(temp: &TempDir, image: &str) {
+    let disk = format!("{}.ext4", sanitize_disk_name(image));
+    transmogrify_docker_image(image, &temp.path().join("disks").join(disk))
+        .await
+        .unwrap();
+}
+
+/// Builds an Alpine image whose app serves the output of `script` on every request to port 3000.
+fn build_script_image(name: &str, script: &str) -> bool {
+    if missing_image("alpine:latest") {
+        return false;
+    }
+    let dir = tempdir().unwrap();
+    write(
+        dir.path().join("handler"),
+        format!("#!/bin/sh\nwhile read -r line && [ ${{#line}} -gt 1 ]; do :; done\nprintf 'HTTP/1.0 200 OK\\r\\n\\r\\n'\n{script}\n"),
+    )
+    .unwrap();
+    write(
+        dir.path().join("Dockerfile"),
+        "FROM alpine:latest\nWORKDIR /srv/app\nENV FROM_IMAGE='image value' OVERRIDDEN=image\n\
+        COPY --chmod=755 handler /handler\n\
+        ENTRYPOINT [\"nc\", \"-lk\", \"-p\", \"3000\"]\nCMD [\"-e\", \"/handler\"]\n",
+    )
+    .unwrap();
+    assert!(command_succeeds(
+        "docker",
+        &["build", "-q", "-t", name, dir.path().to_str().unwrap()]
+    ));
+    true
+}
+
+async fn fetch(address: SocketAddr) -> String {
+    wait_for_http(&Client::new(), address, Duration::from_secs(10))
+        .await
+        .unwrap();
+    get(format!("http://{address}"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_guest_environment() {
+    let image = "paas_test_guest_environment";
+    if missing_microvm_tools()
+        || !build_script_image(
+            image,
+            r#"echo "pid1=$(cat /proc/1/comm) dir=$PWD"
+echo "$FROM_IMAGE|$OVERRIDDEN|$SECRET"
+echo "cmdline=$(cat /proc/cmdline)""#,
+        )
+    {
+        return;
+    }
+    let (temp, runtime) = microvm_runtime();
+    create_disk(&temp, image).await;
+
+    let secret = r#"a b  'c' "d" $HOME `id` \ ñ"#;
+    let env_vars = vec![format!("SECRET={secret}"), "OVERRIDDEN=user".to_string()];
+    let (id, address) = runtime
+        .start_app(image, "3000/tcp", 128, env_vars)
+        .await
+        .unwrap();
+    let body = fetch(address).await;
+    assert!(body.contains("pid1=nc dir=/srv/app\n"), "{body}");
+    assert!(
+        body.contains(&format!("image value|user|{secret}\n")),
+        "{body}"
+    );
+    // Readable by every process in the guest, so it must not hold secrets
+    let cmdline = body.split("cmdline=").nth(1).unwrap();
+    assert!(!cmdline.contains("SECRET"), "{cmdline}");
+
+    // Nothing is left on the host once the microVM is gone
+    runtime.stop_app(&id).await.unwrap();
+    assert_eq!(runtime.active_vm_count().await, 0);
+    assert_eq!(read_dir(temp.path().join("sockets")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn test_guest_reaches_the_internet_but_not_the_host() {
+    let image = "paas_test_guest_network";
+    let script = r#"nc -z -w 5 one.one.one.one 80 && echo "internet=yes"
+for ip in $(ip route | awk '/default/ {print $3}') $HOST_IP; do
+    nc -z -w 2 "$ip" "$HOST_PORT" && echo "host=reachable"
+done
+echo "done""#;
+    if missing_microvm_tools() || !build_script_image(image, script) {
+        return;
+    }
+    let (temp, runtime) = microvm_runtime();
+    create_disk(&temp, image).await;
+
+    // Listens on every address, like a database published by Docker
+    let service = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    // Connecting a UDP socket sends nothing; it only picks this machine's outgoing address
+    let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("1.1.1.1:53").unwrap();
+    let host_ip = probe.local_addr().unwrap().ip();
+    assert!(TcpStream::connect((host_ip, port)).await.is_ok());
+
+    let env_vars = vec![format!("HOST_IP={host_ip}"), format!("HOST_PORT={port}")];
+    let (id, address) = runtime
+        .start_app(image, "3000/tcp", 128, env_vars)
+        .await
+        .unwrap();
+    let body = fetch(address).await;
+    runtime.stop_app(&id).await.unwrap();
+    assert_eq!(body, "internet=yes\ndone\n");
+}
+
+#[tokio::test]
+async fn test_microvms_run_side_by_side_but_cannot_reach_each_other() {
+    let image = "paas_test_guest_neighbours";
+    let script = r#"[ -n "$NEIGHBOUR" ] && nc -z -w 2 "$NEIGHBOUR" 3000 && echo "neighbour=reachable"
+echo "I am $NAME""#;
+    if missing_microvm_tools() || !build_script_image(image, script) {
+        return;
+    }
+    let (temp, runtime) = microvm_runtime();
+    create_disk(&temp, image).await;
+
+    let first_env = vec!["NAME=first".to_string()];
+    let (first, first_address) = runtime
+        .start_app(image, "3000/tcp", 128, first_env)
+        .await
+        .unwrap();
+    assert!(fetch(first_address).await.ends_with("I am first\n"));
+
+    // A second disk: two guests must not write to the same filesystem
+    let copy = "paas_test_guest_neighbours_copy";
+    assert!(command_succeeds("docker", &["tag", image, copy]));
+    create_disk(&temp, copy).await;
+    let second_env = vec![
+        "NAME=second".to_string(),
+        format!("NEIGHBOUR={}", first_address.ip()),
+    ];
+    let (second, second_address) = runtime
+        .start_app(copy, "3000/tcp", 128, second_env)
+        .await
+        .unwrap();
+    assert_ne!(first_address, second_address);
+    assert_eq!(fetch(second_address).await, "I am second\n");
+
+    runtime.stop_app(&first).await.unwrap();
+    runtime.stop_app(&second).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_microvm_shuts_down_when_its_app_exits() {
+    // Its start command is a shell, which exits right away without input
+    let image = "alpine:latest";
+    if missing_microvm_tools() || missing_image(image) {
+        return;
+    }
+    let (temp, runtime) = microvm_runtime();
+    create_disk(&temp, image).await;
     let (id, _) = runtime
         .start_app(image, "3000/tcp", 128, vec![])
         .await
         .unwrap();
-    sleep(Duration::from_secs(5)).await;
-    let alive = UnixStream::connect(sockets.join(format!("{id}.socket")))
+    let shutdown = async {
+        while runtime.is_alive(&id).await {
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), shutdown)
         .await
-        .is_ok();
-    runtime.stop_app(&id).await.unwrap();
-    assert!(alive, "the microVM shut down right after booting");
+        .expect("the microVM kept running after its app exited");
 }
 
+/// The whole path: deploy through the API, cold start through the proxy, sleep, and wake up.
 #[tokio::test]
-#[ignore = "known bug: boots with init=/init, but app disks have no /init, so the kernel panics"]
-async fn test_app_image_boots() {
-    assert_app_image_boots(NetworkMode::Disabled).await;
-}
-
-#[tokio::test]
-#[ignore = "known bug: the default slirp mode never creates the network device it attaches"]
-async fn test_app_image_boots_with_default_network() {
-    assert_app_image_boots(NetworkMode::default()).await;
-}
-
-/// The proxy forwards to 127.0.0.1:<returned port>, so that port must belong to the microVM.
-#[tokio::test]
-#[ignore = "known bug: returns the guest's port number, which is not reachable on the host"]
-async fn test_returned_port_is_not_another_host_service() {
-    if missing_tools(&[Tool::Kvm]) {
+async fn test_deployed_node_app_runs_in_a_microvm() {
+    if missing_microvm_tools() || missing_tools(&[Tool::Nixpacks]) {
         return;
     }
-    let temp = tempdir().unwrap();
-
-    // Stub Firecracker: the test serves the API socket and accepts every call.
-    let api_socket = temp.path().join("api.sock");
-    let api = UnixListener::bind(&api_socket).unwrap();
-    let api_app = Router::new().fallback(any(|| async { StatusCode::NO_CONTENT }));
-    tokio::spawn(async move { axum::serve(api, api_app).await.unwrap() });
-    let binary = temp.path().join("firecracker");
-    write_script(
-        &binary,
-        &format!("ln -s '{}' \"$2\"\nexec sleep 30", api_socket.display()),
-    );
-
-    // An unrelated host service that happens to use the guest app's port number.
-    let unrelated = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let guest_port = unrelated.local_addr().unwrap().port();
-    let unrelated_app = Router::new().fallback(any(|| async { "unrelated host service" }));
-    tokio::spawn(async move { axum::serve(unrelated, unrelated_app).await.unwrap() });
-
-    let disks = temp.path().join("disks");
-    let runtime = FirecrackerRuntime::with_config(
-        binary,
-        temp.path().join("vmlinux"),
-        disks.clone(),
-        temp.path().join("sockets"),
-        NetworkMode::Disabled,
-    )
-    .unwrap();
-    write(disks.join("img.ext4"), "").unwrap();
-    let (id, port) = runtime
-        .start_app("img", &format!("{guest_port}/tcp"), 128, vec![])
-        .await
-        .unwrap();
-    runtime.stop_app(&id).await.unwrap();
-
-    let body = match get(format!("http://127.0.0.1:{port}")).await {
-        Ok(response) => response.text().await.unwrap(),
-        Err(_) => String::new(),
+    let (temp, runtime) = microvm_runtime();
+    let Some(app) = TestApp::start(runtime).await else {
+        return;
     };
-    assert_ne!(body, "unrelated host service");
+    // SAFETY: no other test in this binary reads or writes this variable.
+    unsafe { set_var("FIRECRACKER_DISKS_DIR", temp.path().join("disks")) };
+    let user = app.create_user(false).await;
+    let host = "microvm.localhost";
+    let index = read_to_string(node_fixture().join("index.js")).unwrap();
+    let package = read_to_string(node_fixture().join("package.json")).unwrap();
+    let files = [("index.js", index.as_str()), ("package.json", &package)];
+
+    let deployed = app.deploy(&user, host, &files).await;
+    assert_eq!(deployed.status(), StatusCode::OK);
+
+    for round in ["cold start", "after sleeping"] {
+        let response = app.visit(host).await;
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{round}: {body}");
+        assert!(body.contains("Hello from the dynamically built Node application!"));
+        assert_eq!(app.runtime.active_vm_count().await, 1);
+
+        sleep(Duration::from_millis(200)).await; // let the proxy record the visit
+        query("UPDATE deployments SET last_accessed_at = NOW() - INTERVAL '10 minutes'")
+            .execute(&app.db.pool)
+            .await
+            .unwrap();
+        let reaped = reap_idle_deployments(&app.db.pool, app.runtime.as_ref(), 5)
+            .await
+            .unwrap();
+        assert_eq!(reaped, 1);
+        assert_eq!(app.runtime.active_vm_count().await, 0);
+    }
 }

@@ -5,38 +5,25 @@ use firecracker_client::api::types::{
 use firecracker_client::sdk::VmBuilder;
 use std::collections::HashMap;
 use std::fs::{create_dir_all, remove_file};
+use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::process::Child;
 use tokio::sync::Mutex;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 use super::AppRuntime;
-use super::network::{
-    MicroVmNetworkConfig, NetworkMode, TapDeviceGuard, create_microvm_network_config,
-};
+use super::guest::{INIT_PATH, write_env_disk};
+use super::network::{NetworkLease, NetworkPool};
 use crate::error::AppError;
 
 /// Pure function: Checks whether Linux KVM hardware virtualization (/dev/kvm) is present and accessible.
 pub fn is_kvm_available() -> bool {
     Path::new("/dev/kvm").exists()
-}
-
-/// Pure function: Formats kernel boot parameters with guest environment variables and init configuration.
-pub fn format_kernel_boot_args(base_args: &str, env_vars: &[String]) -> String {
-    let mut args = base_args.trim().to_string();
-    for var in env_vars {
-        if !var.trim().is_empty() {
-            args.push(' ');
-            args.push_str(var.trim());
-        }
-    }
-    args
 }
 
 /// Pure function: Sanitizes an OCI image name into a safe, flat filename for `.ext4` rootfs disks.
@@ -95,18 +82,41 @@ pub fn find_firecracker_binary() -> Result<PathBuf, AppError> {
     ))
 }
 
+/// Files a microVM needs while it exists. Deleted on drop, including when a boot step fails.
+#[derive(Debug)]
+struct InstanceFiles {
+    socket: PathBuf,
+    env_disk: PathBuf,
+}
+
+impl Drop for InstanceFiles {
+    fn drop(&mut self) {
+        let _ = remove_file(&self.socket);
+        let _ = remove_file(&self.env_disk);
+    }
+}
+
 #[derive(Debug)]
 struct ActiveMicroVm {
-    #[allow(dead_code)]
-    instance_id: String,
-    socket_path: PathBuf,
-    child_process: Option<Child>,
-    #[allow(dead_code)]
-    assigned_port: u16,
-    #[allow(dead_code)]
-    network_config: Option<MicroVmNetworkConfig>,
-    #[allow(dead_code)]
-    tap_guard: Option<TapDeviceGuard>,
+    process: Child,
+    _files: InstanceFiles,
+    /// Declared after the process, so the device is only offered again once the VM is gone.
+    _network: NetworkLease,
+}
+
+/// Pure function: Describes a virtio disk backed by a file on the host.
+fn drive(id: &str, path: &Path, is_root_device: bool, is_read_only: bool) -> Drive {
+    Drive {
+        drive_id: id.into(),
+        path_on_host: Some(path.to_string_lossy().to_string()),
+        is_root_device,
+        is_read_only: Some(is_read_only),
+        partuuid: None,
+        rate_limiter: None,
+        cache_type: DriveCacheType::Unsafe,
+        io_engine: DriveIoEngine::Sync,
+        socket: None,
+    }
 }
 
 /// Firecracker microVM execution engine managing isolated guest Linux kernels over UNIX domain sockets.
@@ -115,8 +125,7 @@ pub struct FirecrackerRuntime {
     kernel_path: PathBuf,
     disks_dir: PathBuf,
     sockets_dir: PathBuf,
-    network_mode: NetworkMode,
-    next_subnet_slot: AtomicU32,
+    network: NetworkPool,
     active_vms: Arc<Mutex<HashMap<String, ActiveMicroVm>>>,
 }
 
@@ -138,51 +147,23 @@ impl FirecrackerRuntime {
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir().join("mini-paas").join("sockets"));
 
-        let network_mode = match std::env::var("FIRECRACKER_NET_MODE")
-            .unwrap_or_default()
-            .to_lowercase()
-            .as_str()
-        {
-            "tap" | "kernel_tap" => NetworkMode::KernelTap,
-            "disabled" | "none" => NetworkMode::Disabled,
-            _ => NetworkMode::UserSpaceSlirp,
-        };
-
-        create_dir_all(&disks_dir).map_err(|e| {
-            AppError(format!(
-                "Failed to create disks directory {}: {}",
-                disks_dir.display(),
-                e
-            ))
-        })?;
-
-        create_dir_all(&sockets_dir).map_err(|e| {
-            AppError(format!(
-                "Failed to create sockets directory {}: {}",
-                sockets_dir.display(),
-                e
-            ))
-        })?;
-
-        Ok(Self {
+        Self::with_config(
             firecracker_bin,
             kernel_path,
             disks_dir,
             sockets_dir,
-            network_mode,
-            next_subnet_slot: AtomicU32::new(0),
-            active_vms: Arc::new(Mutex::new(HashMap::new())),
-        })
+            NetworkPool::default(),
+        )
     }
 
-    /// Creates a FirecrackerRuntime with custom explicit paths and network mode (useful for tests).
+    /// Creates a FirecrackerRuntime with custom explicit paths (useful for tests).
     #[allow(dead_code)]
     pub fn with_config(
         firecracker_bin: PathBuf,
         kernel_path: PathBuf,
         disks_dir: PathBuf,
         sockets_dir: PathBuf,
-        network_mode: NetworkMode,
+        network: NetworkPool,
     ) -> Result<Self, AppError> {
         create_dir_all(&disks_dir).map_err(|e| {
             AppError(format!(
@@ -205,8 +186,7 @@ impl FirecrackerRuntime {
             kernel_path,
             disks_dir,
             sockets_dir,
-            network_mode,
-            next_subnet_slot: AtomicU32::new(0),
+            network,
             active_vms: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -227,7 +207,7 @@ impl AppRuntime for FirecrackerRuntime {
         container_port: &str,
         memory_limit_mb: i64,
         env_vars: Vec<String>,
-    ) -> Result<(String, u16), AppError> {
+    ) -> Result<(String, SocketAddr), AppError> {
         // 1. Check KVM hardware virtualization
         if !is_kvm_available() {
             return Err(AppError(
@@ -237,13 +217,13 @@ impl AppRuntime for FirecrackerRuntime {
             ));
         }
 
-        let instance_id = format!("fc-{}", Uuid::new_v4());
-        let socket_path = self.sockets_dir.join(format!("{}.socket", instance_id));
+        let guest_port: u16 = container_port
+            .split('/')
+            .next()
+            .and_then(|port| port.parse().ok())
+            .ok_or_else(|| AppError(format!("Invalid container port: {container_port}")))?;
 
-        // Clean up socket file if dangling
-        if socket_path.exists() {
-            let _ = remove_file(&socket_path);
-        }
+        let instance_id = format!("fc-{}", Uuid::new_v4());
 
         // 2. Locate the ext4 rootfs disk
         let safe_name = sanitize_disk_name(image_name);
@@ -257,56 +237,47 @@ impl AppRuntime for FirecrackerRuntime {
             )));
         }
 
-        // 3. Spawn the Firecracker process
-        let child = tokio::process::Command::new(&self.firecracker_bin)
+        // 3. Reserve a network device and hand over the environment
+        let network = self.network.lease()?;
+        let slot = network.slot;
+        let files = InstanceFiles {
+            socket: self.sockets_dir.join(format!("{instance_id}.socket")),
+            env_disk: self.sockets_dir.join(format!("{instance_id}.env")),
+        };
+        write_env_disk(&files.env_disk, &env_vars)?;
+
+        // 4. Spawn the Firecracker process. The guest console goes to the server's output.
+        let process = tokio::process::Command::new(&self.firecracker_bin)
             .arg("--api-sock")
-            .arg(&socket_path)
+            .arg(&files.socket)
+            .args(["--level", "Warning"])
+            .stdin(Stdio::null())
             .kill_on_drop(true) // Do not orphan the process if a later boot step fails
             .spawn()
             .map_err(|e| AppError(format!("Failed to spawn firecracker process: {}", e)))?;
 
-        // 4. Wait for the UNIX domain socket to be ready
-        let mut ready = false;
-        for _ in 0..20 {
-            if socket_path.exists() {
-                ready = true;
-                break;
+        // 5. Wait for the UNIX domain socket to be ready
+        let wait_for_socket = async {
+            while !files.socket.exists() {
+                sleep(Duration::from_millis(5)).await;
             }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        if !ready {
-            return Err(AppError(format!(
-                "Firecracker daemon did not create socket at {} within 1 second",
-                socket_path.display()
-            )));
-        }
-
-        // 5. Calculate networking parameters
-        let slot = self.next_subnet_slot.fetch_add(1, Ordering::SeqCst);
-        let net_config = if self.network_mode != NetworkMode::Disabled {
-            Some(create_microvm_network_config(
-                &instance_id,
-                slot,
-                self.network_mode,
-            ))
-        } else {
-            None
         };
+        timeout(Duration::from_secs(1), wait_for_socket)
+            .await
+            .map_err(|_| {
+                AppError(format!(
+                    "Firecracker daemon did not create socket at {} within 1 second",
+                    files.socket.display()
+                ))
+            })?;
 
-        // 6. Configure Boot Source, Drives, Machine Limits, and Network via SDK
-        let base_boot = if let Some(ref net) = net_config {
-            format!(
-                "console=ttyS0 reboot=k panic=1 pci=off init=/init {}",
-                net.to_kernel_ip_boot_arg()
-            )
-        } else {
-            "console=ttyS0 reboot=k panic=1 pci=off init=/init".to_string()
-        };
-
-        let boot_args = format_kernel_boot_args(&base_boot, &env_vars);
-
-        let mut vm_builder = VmBuilder::new(&socket_path)
+        // 6. Configure and boot the microVM via SDK
+        let boot_args = format!(
+            "console=ttyS0 quiet reboot=k panic=-1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd \
+            init={INIT_PATH} {}",
+            slot.kernel_ip_arg()
+        );
+        VmBuilder::new(&files.socket)
             .boot_source(BootSource {
                 kernel_image_path: self.kernel_path.to_string_lossy().to_string(),
                 boot_args: Some(boot_args),
@@ -320,99 +291,65 @@ impl AppRuntime for FirecrackerRuntime {
                 cpu_template: None,
                 huge_pages: None,
             })
-            .drive(Drive {
-                drive_id: "rootfs".into(),
-                path_on_host: Some(disk_path.to_string_lossy().to_string()),
-                is_root_device: true,
-                is_read_only: Some(false),
-                partuuid: None,
-                rate_limiter: None,
-                cache_type: DriveCacheType::Unsafe,
-                io_engine: DriveIoEngine::Sync,
-                socket: None,
-            });
-
-        // 7. Attach Network Interface & Guard if applicable
-        let mut tap_guard = None;
-        if let Some(ref net) = net_config {
-            if net.mode == NetworkMode::KernelTap {
-                tap_guard = Some(TapDeviceGuard::create(&net.host_dev_name, &net.host_ip)?);
-            }
-
-            vm_builder = vm_builder.network_interface(NetworkInterface {
-                iface_id: net.iface_id.clone(),
-                host_dev_name: net.host_dev_name.clone(),
-                guest_mac: Some(net.guest_mac.clone()),
+            .drive(drive("rootfs", &disk_path, true, false))
+            .drive(drive("env", &files.env_disk, false, true))
+            .network_interface(NetworkInterface {
+                iface_id: "eth0".to_string(),
+                host_dev_name: slot.tap_name(),
+                guest_mac: Some(slot.guest_mac()),
                 rx_rate_limiter: None,
                 tx_rate_limiter: None,
-            });
-        }
+            })
+            .start()
+            .await
+            .map_err(|e| {
+                AppError(format!(
+                    "Failed to configure and boot Firecracker microVM: {}",
+                    e
+                ))
+            })?;
 
-        // 8. Boot the MicroVM instance
-        vm_builder.start().await.map_err(|e| {
-            AppError(format!(
-                "Failed to configure and boot Firecracker microVM: {}",
-                e
-            ))
-        })?;
+        // Firecracker has it open by now, so the secrets need not stay on the host's disk
+        let _ = remove_file(&files.env_disk);
 
-        // Parse target port from container_port string (e.g. "3000/tcp" -> 3000)
-        let guest_port = container_port
-            .split('/')
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(3000);
-
-        let mut guard = self.active_vms.lock().await;
-        guard.insert(
+        self.active_vms.lock().await.insert(
             instance_id.clone(),
             ActiveMicroVm {
-                instance_id: instance_id.clone(),
-                socket_path,
-                child_process: Some(child),
-                assigned_port: guest_port,
-                network_config: net_config,
-                tap_guard,
+                process,
+                _files: files,
+                _network: network,
             },
         );
 
-        println!(
-            "🚀 [FIRECRACKER RUNTIME] Booted microVM {} on guest port {}",
-            instance_id, guest_port
-        );
-
-        Ok((instance_id, guest_port))
+        let address = SocketAddr::from((slot.guest_ip(), guest_port));
+        println!("🚀 [FIRECRACKER RUNTIME] Booted microVM {instance_id} at {address}");
+        Ok((instance_id, address))
     }
 
     async fn stop_app(&self, instance_id: &str) -> Result<(), AppError> {
-        let mut guard = self.active_vms.lock().await;
-        if let Some(mut vm) = guard.remove(instance_id) {
-            if let Some(mut child) = vm.child_process.take() {
-                let _ = child.kill().await;
-            }
-            if vm.socket_path.exists() {
-                let _ = remove_file(&vm.socket_path);
-            }
+        let vm = self.active_vms.lock().await.remove(instance_id);
+        if let Some(mut vm) = vm {
+            let _ = vm.process.kill().await;
             println!("🛑 [FIRECRACKER RUNTIME] Destroyed microVM {}", instance_id);
         }
         Ok(())
+    }
+
+    /// A microVM shuts down when its app exits, and none survive a restart of the server.
+    async fn is_alive(&self, instance_id: &str) -> bool {
+        let mut vms = self.active_vms.lock().await;
+        vms.get_mut(instance_id)
+            .is_some_and(|vm| matches!(vm.process.try_wait(), Ok(None)))
+    }
+
+    fn boots_from_disk(&self) -> bool {
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_format_kernel_boot_args() {
-        let base = "console=ttyS0 reboot=k panic=1";
-        let envs = vec!["PORT=3000".to_string(), "NODE_ENV=production".to_string()];
-        let formatted = format_kernel_boot_args(base, &envs);
-        assert_eq!(
-            formatted,
-            "console=ttyS0 reboot=k panic=1 PORT=3000 NODE_ENV=production"
-        );
-    }
 
     #[test]
     fn test_sanitize_disk_name() {

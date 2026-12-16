@@ -12,12 +12,12 @@ use std::time::Duration;
 /// Boots the image, fetches its index page, and removes the container.
 async fn fetch_index(image: &str, container_port: &str) -> String {
     let runtime = DockerRuntime::new().unwrap();
-    let (id, port) = runtime
+    let (id, address) = runtime
         .start_app(image, container_port, 128, vec![])
         .await
         .unwrap();
-    let ready = wait_for_http(&Client::new(), "127.0.0.1", port, Duration::from_secs(10)).await;
-    let body = match get(format!("http://127.0.0.1:{port}")).await {
+    let ready = wait_for_http(&Client::new(), address, Duration::from_secs(10)).await;
+    let body = match get(format!("http://{address}")).await {
         Ok(response) => response.text().await.unwrap_or_default(),
         Err(_) => String::new(),
     };

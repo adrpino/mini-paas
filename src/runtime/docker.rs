@@ -8,6 +8,7 @@ use bollard::{
     },
 };
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 
 use super::AppRuntime;
@@ -44,14 +45,14 @@ impl DockerRuntime {
 #[async_trait]
 impl AppRuntime for DockerRuntime {
     /// Boots a Docker container from the specified image with strict sandboxing.
-    /// Returns (container_id, host_port).
+    /// Returns (container_id, host_address).
     async fn start_app(
         &self,
         image_name: &str,
         container_port: &str,
         memory_limit_mb: i64,
         env_vars: Vec<String>,
-    ) -> Result<(String, u16), AppError> {
+    ) -> Result<(String, SocketAddr), AppError> {
         let memory_bytes = memory_limit_mb * 1024 * 1024;
 
         // 1. Tell Docker to assign a random host port to our container port
@@ -115,7 +116,7 @@ impl AppRuntime for DockerRuntime {
             .and_then(|port_str| port_str.parse::<u16>().ok())
             .ok_or_else(|| AppError("Failed to extract mapped port from Docker".into()))?;
 
-        Ok((container_id, assigned_port))
+        Ok((container_id, (Ipv4Addr::LOCALHOST, assigned_port).into()))
     }
 
     /// Gracefully stops and forcefully removes a container.

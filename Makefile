@@ -1,4 +1,4 @@
-.PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc test-net test-proxy lint fmt dev clean vm-up vm-down vm-shell vm-provision
+.PHONY: help up down db-up db-down db-reset test test-mock test-disk test-fc test-net test-proxy lint fmt dev clean setup-firecracker vm-up vm-down vm-shell vm-provision
 
 # Default target
 help:
@@ -13,6 +13,7 @@ help:
 	@echo "  make test-fc      - Run Firecracker lifecycle tests"
 	@echo "  make test-net     - Run microVM networking and IP allocation tests"
 	@echo "  make test-proxy   - Run proxy cold-start and reaper lifecycle tests"
+	@echo "  make setup-firecracker - Prepare this Linux host to run apps in microVMs (uses sudo)"
 	@echo "  make vm-provision - Automatically provision Lima VM with kernel, Firecracker & KVM"
 	@echo "  make vm-up        - Start local Linux VM with nested KVM (Apple Silicon / Lima)"
 	@echo "  make vm-down      - Stop local Lima development VM"
@@ -34,6 +35,9 @@ db-down:
 db-reset:
 	docker compose down -v
 	docker compose up -d db
+
+setup-firecracker:
+	sudo scripts/setup_firecracker.sh
 
 # Apple Silicon Lima VM with hardware nested KVM
 vm-provision:

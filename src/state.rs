@@ -1,9 +1,11 @@
-use reqwest::Client;
+use reqwest::{Client, redirect::Policy};
 use secrecy::SecretString;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::OnceCell;
 
 use crate::error::AppError;
@@ -20,8 +22,8 @@ pub fn database_url() -> String {
     })
 }
 
-/// Outcome of a cold start, shared by every request that waits for it: the port or an error message.
-pub type ColdStart = Arc<OnceCell<Result<u16, String>>>;
+/// Outcome of a cold start, shared by every request that waits for it: the address or an error message.
+pub type ColdStart = Arc<OnceCell<Result<SocketAddr, String>>>;
 
 /// The shared state passed to all Axum routes.
 pub struct AppState {
@@ -77,7 +79,13 @@ impl AppState {
         master_key: SecretString,
     ) -> Self {
         Self {
-            http_client: Client::new(),
+            http_client: Client::builder()
+                // Instances are on this host; a longer wait means the microVM is gone
+                .connect_timeout(Duration::from_secs(2))
+                // Redirects are for the visitor; following one could expose services on this host
+                .redirect(Policy::none())
+                .build()
+                .expect("Failed to create HTTP client"),
             runtime,
             db,
             master_key,

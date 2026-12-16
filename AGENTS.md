@@ -31,7 +31,7 @@ This document establishes development conventions, architectural rules, and codi
 * **Runtime Abstraction:** All container and microVM execution logic must adhere to the `AppRuntime` trait in `src/runtime/mod.rs`.
 * **Local Testing:** Unit and proxy tests should leverage `LocalMockRuntime` (`src/runtime/mock.rs`) for sub-second, zero-dependency testing without Docker or KVM.
 * **Engine Selection:** The runtime is chosen by the `PAAS_RUNTIME` env var (`mock`, `docker`, or `firecracker`) in `src/state.rs`. It defaults to `docker`; Firecracker is opt-in and is never auto-detected.
-* **Production / Linux:** Firecracker (`src/runtime/firecracker.rs`) requires a Linux host with `/dev/kvm`, the `firecracker` binary, and a guest kernel (`FIRECRACKER_KERNEL_PATH`).
+* **Production / Linux:** Firecracker (`src/runtime/firecracker.rs`) requires a Linux host with `/dev/kvm`, the `firecracker` binary, a guest kernel (`FIRECRACKER_KERNEL_PATH`), and network devices. `make setup-firecracker` provides all of them. The server must never need root: privileged setup belongs in `scripts/setup_network.sh`, whose addresses must match `NetworkSlot` in `src/runtime/network.rs`.
 
 ---
 
@@ -49,13 +49,16 @@ make db-reset    # Wipe DB volume and re-initialize fresh schema
 make test        # Run all unit, integration, and transmogrifier tests
 make test-mock   # Run fast in-process mock runtime tests (<100ms)
 make test-disk   # Run rootless ext4 transmogrifier tests
-make test-fc     # Run Firecracker lifecycle tests (real VM boots are known bugs, see below)
+make test-fc     # Run Firecracker tests, which boot real microVMs if the host is prepared
 make test-net    # Run microVM networking and IP allocation tests
 make test-proxy  # Run proxy cold-start and reaper lifecycle tests
 make lint        # Run cargo fmt check and clippy with -D warnings
 make fmt         # Auto-format all Rust code
 make dev         # Start the mini-paas router server locally
 make clean       # Run cargo clean and delete /tmp/paas-* and /tmp/test_disk*.ext4
+
+# MicroVMs on Linux
+make setup-firecracker  # Install Firecracker, a guest kernel and network devices (uses sudo)
 
 # Local Apple Silicon MicroVM Sandbox (Lima)
 make vm-provision  # Provision Lima VM with kernel, Firecracker & KVM
@@ -78,6 +81,7 @@ make lint && make test
 * **Use the harness in `tests/common/mod.rs`.** `TestApp::start(runtime)` serves the real `build_router()` on a random port with a private database that is dropped afterwards. Do not assemble routers or databases by hand in tests.
 * **Declare optional tools.** Start a test with `missing_tools(&[Tool::Docker, ...])` or `missing_image(...)` so it skips with a message where a tool is missing (e.g. KVM on macOS). Tests that use `TestApp` skip when PostgreSQL is not running; start it with `make up` (export `PAAS_DB_PORT` first if 5432 is taken).
 * **A green run may contain skips.** Look for `⚠️ Skipping test` in the output, or set `PAAS_TEST_STRICT=1` to turn skips into failures. CI (`.github/workflows/ci.yml`) does this on Linux; its macOS job allows skips.
+* **Real microVM tests** all live in `tests/firecracker_lifecycle_test.rs` and share one `NetworkPool`; in separate files or pools they would compete for network devices.
 * **Known bugs** are `#[ignore]`d tests with the reason. Reproduce them with `cargo test -- --ignored`, and remove the attribute when fixing one.
 
 ### Clean Up Build Artifacts
@@ -101,8 +105,9 @@ Do this at the end of the task, not between builds, because the next build has t
 * **`src/runtime/mock.rs`:** In-process TCP mock runtime for fast local unit testing on macOS.
 * **`src/runtime/docker.rs`:** Bollard-based Docker container runtime engine (default).
 * **`src/runtime/firecracker.rs`:** Firecracker microVM lifecycle engine.
-* **`src/runtime/network.rs`:** MicroVM `/30` subnet allocation, deterministic MACs, and TAP device guards.
-* **`src/transmogrifier.rs`:** Rootless OCI-to-ext4 MicroVM disk generator (`mkfs.ext4 -d`).
+* **`src/runtime/guest.rs`:** Init script and environment disk for microVMs. Treats image contents as untrusted.
+* **`src/runtime/network.rs`:** MicroVM addresses and the pool of pre-created TAP devices.
+* **`src/transmogrifier.rs`:** Rootless OCI-to-ext4 bootable MicroVM disk generator (`mkfs.ext4 -d`).
 * **`src/proxy.rs`:** Dynamic reverse proxy with automated cold-start handling.
 * **`src/reaper.rs`:** Background scale-to-zero garbage collection daemon.
 * **`src/crypto.rs`:** ChaCha20-Poly1305 encryption for environment variable secrets.

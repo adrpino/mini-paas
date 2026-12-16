@@ -6,9 +6,7 @@ set -euo pipefail
 # -------------------------------------------------------------------
 
 VM_NAME="fc-dev"
-FC_VERSION="v1.12.1"
-KERNEL_URL="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.12/aarch64/vmlinux-6.1.102"
-FC_TGZ_URL="https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}/firecracker-${FC_VERSION}-aarch64.tgz"
+SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 
 echo "🚀 [1/4] Checking Lima installation on host..."
 if ! command -v limactl &> /dev/null; then
@@ -24,43 +22,13 @@ else
 fi
 
 echo "📦 [3/4] Provisioning Firecracker and Kernel inside ${VM_NAME}..."
-limactl shell "${VM_NAME}" sudo bash -s <<EOF
+limactl copy "${SCRIPTS}/setup_firecracker.sh" "${SCRIPTS}/setup_network.sh" "${VM_NAME}:/tmp/"
+limactl shell "${VM_NAME}" bash -s <<'GUEST'
 set -euo pipefail
-
-# 1. Update and install packages
-apt-get update -qq
-apt-get install -y -qq curl e2fsprogs jq iproute2 iptables
-
-# 2. Setup directory tree
-mkdir -p /opt/mini-paas/kernels /opt/mini-paas/disks /opt/mini-paas/sockets
-chmod 777 /opt/mini-paas/disks /opt/mini-paas/sockets
-
-# 3. Download ARM64 Linux Kernel (vmlinux)
-if [ ! -f /opt/mini-paas/kernels/vmlinux ]; then
-    echo "⬇️ Downloading ARM64 vmlinux kernel..."
-    curl -fsSL -o /opt/mini-paas/kernels/vmlinux "${KERNEL_URL}"
-    chmod +r /opt/mini-paas/kernels/vmlinux
-fi
-
-# 4. Download and install Firecracker binary
-if ! command -v firecracker &> /dev/null; then
-    echo "⬇️ Downloading Firecracker ${FC_VERSION} binary..."
-    curl -fsSL -o /tmp/fc.tgz "${FC_TGZ_URL}"
-    tar -xzf /tmp/fc.tgz -C /tmp
-    mv /tmp/release-${FC_VERSION}-aarch64/firecracker-${FC_VERSION}-aarch64 /usr/local/bin/firecracker
-    mv /tmp/release-${FC_VERSION}-aarch64/jailer-${FC_VERSION}-aarch64 /usr/local/bin/jailer || true
-    chmod +x /usr/local/bin/firecracker
-    rm -rf /tmp/fc.tgz /tmp/release-*
-fi
-
-# 5. Fix KVM permissions for non-root users
-if [ -e /dev/kvm ]; then
-    chmod 666 /dev/kvm
-    echo "✅ Hardware KVM (/dev/kvm) is ACTIVE and accessible!"
-else
-    echo "⚠️ Warning: /dev/kvm not found inside VM. Ensure macOS 15+ and M3/M4 chip."
-fi
-EOF
+sudo apt-get update -qq
+sudo apt-get install -y -qq curl e2fsprogs jq iproute2 iptables
+sudo /tmp/setup_firecracker.sh
+GUEST
 
 echo "✨ [4/4] Verifying Firecracker version inside VM..."
 limactl shell "${VM_NAME}" firecracker --version

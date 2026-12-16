@@ -2,7 +2,7 @@
 
 A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full lifecycle of web applications using **Nixpacks** zero-config builds, sandboxed **Docker** containers, and an asynchronous reverse proxy with transparent **scale-to-zero** and cold starts on demand.
 
-> **Status:** Docker is the default and only engine that runs real apps today. Hardware-isolated **Firecracker MicroVMs** are in development and [cannot run apps yet](#firecracker-status).
+> **Status:** Docker is the default engine. On Linux hosts with KVM, apps can run in hardware-isolated **Firecracker MicroVMs** instead: see [Running Apps in MicroVMs](#running-apps-in-microvms-linux).
 
 ---
 
@@ -13,9 +13,9 @@ A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full 
             │ (1. Deploy code tarball)
             ▼
    [ Nixpacks Builder ] ──> [ OCI Container Image ] ──> [ Rootfs Disk: app.ext4 ]
-                                   │                     (for Firecracker, experimental)
+                                   │                           (for Firecracker)
                                    ▼ (2. Cold start on first request)
-[ Incoming Request ] ──► [ Axum Reverse Proxy ] ──► [ Docker Container :3000 ]
+[ Incoming Request ] ──► [ Axum Reverse Proxy ] ──► [ Docker Container or MicroVM :3000 ]
                                    │
                                    ▼ (3. Idle for >5 mins)
                            [ Reaper Daemon ] (Scale to Zero)
@@ -28,9 +28,9 @@ A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full 
 * **Multi-Engine Execution (`AppRuntime`):**
   * **Docker Runtime (`src/runtime/docker.rs`, default):** Containers with dropped capabilities, no privilege escalation, and memory and process limits.
   * **Local Mock Runtime (`src/runtime/mock.rs`):** Ultra-fast, in-process TCP runtime for sub-50ms local development on macOS without Docker or KVM.
-  * **Firecracker Runtime (`src/runtime/firecracker.rs`, experimental):** Isolates each app inside its own Linux guest kernel via KVM.
-* **The Image Transmogrifier (`src/transmogrifier.rs`):** Automatically converts OCI/Docker images into `ext4` MicroVM disks, without root, using `mkfs.ext4 -d`.
-* **MicroVM Networking (`src/runtime/network.rs`, experimental):** Point-to-point `/30` subnets (`172.19.0.0/16`), deterministic MAC generation (`06:xx:...`), and automated RAII TAP device lifecycle guards.
+  * **Firecracker Runtime (`src/runtime/firecracker.rs`, Linux):** Isolates each app inside its own Linux guest kernel via KVM.
+* **The Image Transmogrifier (`src/transmogrifier.rs`):** Automatically converts OCI/Docker images into bootable `ext4` MicroVM disks, without root, using `mkfs.ext4 -d` and a generated init script (`src/runtime/guest.rs`).
+* **MicroVM Networking (`src/runtime/network.rs`):** One pre-created TAP device and private `/30` subnet (`10.231.0.0/16`) per microVM, so the server needs no root. Guests reach the internet, but not each other, the host or the local network.
 * **Dynamic Routing & Scale-to-Zero (`src/proxy.rs` & `src/reaper.rs`):** Subdomain-based proxying with automatic cold-starts on incoming requests and automatic teardown of idle instances.
 * **Zero-Config Builds (Nixpacks):** Automated language and runtime detection (Node.js, Python, Rust, Go, etc.) without requiring Dockerfiles.
 * **Military-Grade Secret Encryption (`src/crypto.rs`):** Environment variables encrypted at rest with **ChaCha20-Poly1305** and protected in RAM with zeroizing `SecretString`.
@@ -46,6 +46,7 @@ A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full 
   * **macOS:** `brew install e2fsprogs`
   * **Linux:** `sudo apt-get install e2fsprogs`
 * **Docker / Rancher Desktop:** Used by Nixpacks to build images and by the default runtime to run apps.
+* **Node.js:** Needed to compile the server, because a build dependency generates code with `npx`.
 * **Nixpacks:** Install via `cargo install nixpacks` or `brew install nixpacks`.
 * **Lima (Optional for Apple Silicon Macs):** `brew install lima` (for testing real nested KVM microVMs on macOS).
 
@@ -73,7 +74,7 @@ PAAS_PORT=8080
 PAAS_DB_PORT=5432     # Used by docker-compose and the default DATABASE_URL
 # DATABASE_URL=postgres://user:password@host:5432/db  # Only for another database
 PAAS_MASTER_KEY=01234567890123456789012345678901
-PAAS_RUNTIME=docker  # Options: docker, mock (fake responses, no Docker needed), firecracker (experimental)
+PAAS_RUNTIME=docker  # Options: docker, mock (fake responses, no Docker needed), firecracker (Linux with KVM)
 ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=secure-password
 ```
@@ -101,6 +102,9 @@ make test-proxy    # Run proxy cold-start and reaper lifecycle tests
 make lint          # Run cargo fmt check and clippy (-D warnings)
 make fmt           # Auto-format all Rust code
 make clean         # Remove build artifacts and temporary disks
+
+# MicroVMs
+make setup-firecracker  # Prepare this Linux host to run apps in microVMs (uses sudo)
 
 # Local Apple Silicon MicroVM Sandbox (Lima)
 make vm-provision  # Automatically provision Lima VM with kernel & Firecracker
@@ -147,6 +151,28 @@ Access your application live at `http://my-app.localhost:8080`!
 
 ---
 
+## Running Apps in MicroVMs (Linux)
+
+Needs a Linux host with systemd and `/dev/kvm`. Prepare it once:
+```bash
+make setup-firecracker
+```
+This installs Firecracker and a guest kernel, adds you to the `kvm` group (log in again afterwards), and installs a service that creates the network devices and firewall rules at every boot. Then start the server as your normal user:
+```bash
+PAAS_RUNTIME=firecracker FIRECRACKER_DISKS_DIR=$HOME/.mini-paas/disks make dev
+```
+Apps deployed while running on Docker work too, as long as their disk is still in `FIRECRACKER_DISKS_DIR`. It defaults to a folder in `/tmp`, which is usually emptied on reboot; apps then have to be deployed again.
+
+**Good to know**
+* Up to 32 microVMs run at once. For more, run `sudo PAAS_TAP_COUNT=100 scripts/setup_firecracker.sh`.
+* Apps cannot connect to the host or to private addresses, so a database must be reachable over the internet.
+* Apps run as root inside their microVM, whatever user the image specifies. Images need `/bin/sh` and `mount`, which Nixpacks images have.
+* Files an app writes stay on its disk between cold starts, and are lost on the next deploy.
+* If the server is killed with `kill -9`, its microVMs keep running until you stop them with `pkill firecracker`.
+* Firecracker's own hardening (the `jailer`) is not used yet, so do not treat this as ready for hostile tenants.
+
+---
+
 ## Project Structure
 
 ```
@@ -169,7 +195,8 @@ mini-paas/
 │   │   ├── mod.rs           # AppRuntime trait & RuntimeEngine router
 │   │   ├── mock.rs          # In-process TCP mock runtime for macOS dev
 │   │   ├── firecracker.rs   # Firecracker microVM process & SDK orchestrator
-│   │   ├── network.rs       # /30 IP subnet allocator, MAC hashing & TAP guards
+│   │   ├── guest.rs         # Init script and environment disk for microVMs
+│   │   ├── network.rs       # MicroVM addresses and the pool of TAP devices
 │   │   └── docker.rs        # Bollard-based Docker runtime engine
 │   └── bin/
 │       └── cli.rs           # Developer CLI implementation (`paas`)
@@ -177,6 +204,8 @@ mini-paas/
 ├── templates/               # Server-side Askama HTML templates
 ├── tests/                   # Integration tests and shared harness (tests/common)
 ├── scripts/
+│   ├── setup_firecracker.sh # Prepares a Linux host for microVMs
+│   ├── setup_network.sh     # Creates microVM network devices and firewall rules
 │   └── setup_lima.sh        # One-click Lima KVM provisioner for Apple Silicon
 ├── firecracker_migration.md # Architectural blueprint & migration roadmap
 ├── Makefile                 # Developer build & test automation
@@ -192,10 +221,4 @@ The project enforces zero-warning compliance across formatting, linting, and tes
 ```bash
 make lint && make test
 ```
-Tests that need PostgreSQL, Docker, Nixpacks, `mkfs.ext4` or KVM are skipped when those are missing. Set `PAAS_TEST_STRICT=1` to fail instead of skipping. CI runs the suite on Linux (strict) and macOS.
-
-### Firecracker Status
-`PAAS_RUNTIME=firecracker` cannot run apps yet. The remaining gaps each have an ignored test; run them with `cargo test -- --ignored`:
-* App disks have no `/init`, so the guest kernel panics at boot.
-* The default network mode never creates the network device it attaches.
-* The proxy connects to `127.0.0.1`, where the microVM is not reachable.
+Tests that need PostgreSQL, Docker, Nixpacks, `mkfs.ext4` or Firecracker are skipped when those are missing. Set `PAAS_TEST_STRICT=1` to fail instead of skipping. CI runs the suite on Linux (strict, with real microVMs) and macOS.

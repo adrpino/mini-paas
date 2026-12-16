@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use axum::{Router, routing::any};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, oneshot},
@@ -12,8 +12,6 @@ use crate::error::AppError;
 
 #[derive(Debug)]
 struct RunningMockInstance {
-    #[allow(dead_code)]
-    port: u16,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -66,7 +64,7 @@ impl AppRuntime for LocalMockRuntime {
         _container_port: &str,
         _memory_limit_mb: i64,
         _env_vars: Vec<String>,
-    ) -> Result<(String, u16), AppError> {
+    ) -> Result<(String, SocketAddr), AppError> {
         let instance_id = format!("mock-{}", Uuid::new_v4());
 
         // Bind to a free local port
@@ -74,10 +72,9 @@ impl AppRuntime for LocalMockRuntime {
             .await
             .map_err(|e| AppError(format!("Failed to bind mock TCP port: {}", e)))?;
 
-        let port = listener
+        let address = listener
             .local_addr()
-            .map_err(|e| AppError(format!("Failed to get local port: {}", e)))?
-            .port();
+            .map_err(|e| AppError(format!("Failed to get local address: {}", e)))?;
 
         let response_body = self.custom_response_body.clone().unwrap_or_else(|| {
             format!(
@@ -106,17 +103,16 @@ impl AppRuntime for LocalMockRuntime {
         guard.insert(
             instance_id.clone(),
             RunningMockInstance {
-                port,
                 shutdown_tx: Some(shutdown_tx),
             },
         );
 
         println!(
-            "🧪 [MOCK RUNTIME] Started mock instance {} on port {}",
-            instance_id, port
+            "🧪 [MOCK RUNTIME] Started mock instance {} on {}",
+            instance_id, address
         );
 
-        Ok((instance_id, port))
+        Ok((instance_id, address))
     }
 
     async fn stop_app(&self, instance_id: &str) -> Result<(), AppError> {
@@ -128,6 +124,10 @@ impl AppRuntime for LocalMockRuntime {
             println!("🧪 [MOCK RUNTIME] Stopped mock instance {}", instance_id);
         }
         Ok(())
+    }
+
+    async fn is_alive(&self, instance_id: &str) -> bool {
+        self.is_running(instance_id).await
     }
 }
 
@@ -141,28 +141,28 @@ mod tests {
         let runtime = LocalMockRuntime::new();
         let client = Client::new();
 
-        let (id1, port1) = runtime
+        let (id1, address1) = runtime
             .start_app("img1", "3000", 128, vec![])
             .await
             .unwrap();
-        let (id2, port2) = runtime
+        let (id2, address2) = runtime
             .start_app("img2", "3000", 128, vec![])
             .await
             .unwrap();
 
         assert_ne!(
-            port1, port2,
-            "Different instances must receive distinct ports"
+            address1, address2,
+            "Different instances must receive distinct addresses"
         );
         assert_eq!(runtime.active_instances_count().await, 2);
 
         let res1 = client
-            .get(format!("http://127.0.0.1:{}", port1))
+            .get(format!("http://{}", address1))
             .send()
             .await
             .unwrap();
         let res2 = client
-            .get(format!("http://127.0.0.1:{}", port2))
+            .get(format!("http://{}", address2))
             .send()
             .await
             .unwrap();
@@ -195,12 +195,12 @@ mod tests {
         let runtime = LocalMockRuntime::with_response(html);
         let client = Client::new();
 
-        let (id, port) = runtime
+        let (id, address) = runtime
             .start_app("web-app", "80", 64, vec![])
             .await
             .unwrap();
         let res = client
-            .get(format!("http://127.0.0.1:{}", port))
+            .get(format!("http://{}", address))
             .send()
             .await
             .unwrap();

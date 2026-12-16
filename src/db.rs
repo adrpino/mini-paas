@@ -58,7 +58,7 @@ pub struct Deployment {
     pub image_name: String,
     pub status: String,
     pub container_id: Option<String>,
-    pub internal_port: Option<i32>,
+    pub address: Option<String>,
     pub memory_limit_mb: Option<i32>,
     pub scale_to_zero: Option<bool>,
     pub last_accessed_at: Option<OffsetDateTime>,
@@ -144,7 +144,7 @@ pub async fn get_deployment_by_id(pool: &PgPool, id: &str) -> Result<Deployment,
 
 pub async fn set_deployment_sleeping(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE deployments SET status = 'SLEEPING', container_id = NULL, internal_port = NULL WHERE id = $1"
+        "UPDATE deployments SET status = 'SLEEPING', container_id = NULL, address = NULL WHERE id = $1"
     )
     .bind(id)
     .execute(pool)

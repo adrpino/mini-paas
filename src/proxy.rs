@@ -4,17 +4,26 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
+use reqwest::Client;
 use secrecy::ExposeSecret;
 use sqlx::Row;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::spawn;
+use tokio::{
+    net::TcpStream,
+    spawn,
+    time::{sleep, timeout},
+};
 
 use crate::crypto::decrypt_secret;
 use crate::db::get_deployment_by_id;
 use crate::error::AppError;
 use crate::state::{AppState, ColdStart};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Pure function: Extracts the clean subdomain hostname from the incoming HTTP Host header.
 /// Strips optional port specifications (e.g., `"my-app.localhost:8080"` -> `"my-app.localhost"`).
@@ -24,39 +33,40 @@ pub fn extract_subdomain(host_header: Option<&str>) -> &str {
 }
 
 /// Pure function: Builds the destination target HTTP URL for proxy forwarding.
-pub fn build_target_url(host_or_ip: &str, port: u16, path_and_query: Option<&str>) -> String {
+pub fn build_target_url(address: SocketAddr, path_and_query: Option<&str>) -> String {
     let pq = path_and_query.unwrap_or("");
-    let formatted_pq = if !pq.is_empty() && !pq.starts_with('/') {
-        format!("/{}", pq)
+    let separator = if pq.is_empty() || pq.starts_with('/') {
+        ""
     } else {
-        pq.to_string()
+        "/"
     };
-    format!("http://{}:{}{}", host_or_ip, port, formatted_pq)
+    format!("http://{address}{separator}{pq}")
 }
 
-/// Pings the target host and port via HTTP until it starts responding or reaches timeout.
+/// Polls the address via HTTP until it starts responding or reaches the timeout.
 pub async fn wait_for_http(
-    client: &reqwest::Client,
-    host: &str,
-    port: u16,
+    client: &Client,
+    address: SocketAddr,
     max_duration: Duration,
 ) -> Result<(), AppError> {
-    let url = format!("http://{}:{}", host, port);
-    let start_time = std::time::Instant::now();
-    let poll_interval = Duration::from_millis(50);
-
-    while start_time.elapsed() < max_duration {
-        // Send a lightweight GET request. Any HTTP status (200, 404, etc.) indicates the server is up.
-        if client.get(&url).send().await.is_ok() {
-            return Ok(());
+    let url = build_target_url(address, None);
+    let poll = async {
+        loop {
+            // A booting microVM drops packets instead of refusing them, so give up on each
+            // connection quickly rather than waiting for TCP to retry.
+            let connected = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await;
+            // Any HTTP status (200, 404, etc.) indicates the server is up.
+            if matches!(connected, Ok(Ok(_))) && client.get(&url).send().await.is_ok() {
+                return;
+            }
+            sleep(POLL_INTERVAL).await;
         }
-        tokio::time::sleep(poll_interval).await;
-    }
-
-    Err(AppError(format!(
-        "Application at {}:{} did not respond to HTTP within {:?}",
-        host, port, max_duration
-    )))
+    };
+    timeout(max_duration, poll).await.map_err(|_| {
+        AppError(format!(
+            "Application at {address} did not respond to HTTP within {max_duration:?}"
+        ))
+    })
 }
 
 /// Helper: Fetches and decrypts environment variables for a deployment from the database.
@@ -79,9 +89,12 @@ async fn fetch_and_decrypt_env_vars(state: &AppState, deployment_id: &str) -> Ve
     injected_env_vars
 }
 
-/// Wakes a deployment and returns its port. Concurrent calls share a single boot and its result.
+/// Wakes a deployment and returns its address. Concurrent calls share a single boot and its result.
 /// Runs in its own task, so a client that disconnects mid-boot cannot orphan the instance.
-async fn wake_deployment(state: &Arc<AppState>, deployment_id: &str) -> Result<u16, AppError> {
+async fn wake_deployment(
+    state: &Arc<AppState>,
+    deployment_id: &str,
+) -> Result<SocketAddr, AppError> {
     let state = state.clone();
     let id = deployment_id.to_string();
 
@@ -111,13 +124,26 @@ fn cold_starts(state: &AppState) -> MutexGuard<'_, HashMap<String, ColdStart>> {
 }
 
 /// Helper: Performs cold boot for an asleep or unassigned deployment.
-async fn cold_boot_deployment(state: &AppState, deployment_id: &str) -> Result<u16, AppError> {
+async fn cold_boot_deployment(
+    state: &AppState,
+    deployment_id: &str,
+) -> Result<SocketAddr, AppError> {
     // Another request may have finished booting it since the caller looked
     let deployment = get_deployment_by_id(&state.db, deployment_id)
         .await
         .map_err(|e| AppError(e.to_string()))?;
-    if let ("RUNNING", Some(port)) = (deployment.status.as_str(), deployment.internal_port) {
-        return Ok(port as u16);
+    if let Some(instance_id) = &deployment.container_id
+        && deployment.status == "RUNNING"
+    {
+        if let Some(address) = &deployment.address
+            && state.runtime.is_alive(instance_id).await
+        {
+            return parse_address(address);
+        }
+        // It crashed or lost its address: free what it still holds before replacing it
+        if let Err(e) = state.runtime.stop_app(instance_id).await {
+            println!("⚠️ [ROUTER] Failed to clean up instance {instance_id}: {e}");
+        }
     }
     let memory_limit_mb = i64::from(deployment.memory_limit_mb.unwrap_or(128));
 
@@ -126,7 +152,7 @@ async fn cold_boot_deployment(state: &AppState, deployment_id: &str) -> Result<u
     // Nixpacks standard default port
     let target_internal_port = "3000/tcp";
 
-    let (instance_id, assigned_port) = state
+    let (instance_id, address) = state
         .runtime
         .start_app(
             &deployment.image_name,
@@ -137,13 +163,7 @@ async fn cold_boot_deployment(state: &AppState, deployment_id: &str) -> Result<u
         .await?;
 
     // Probe the newly booted application
-    let ready = wait_for_http(
-        &state.http_client,
-        "127.0.0.1",
-        assigned_port,
-        Duration::from_secs(5),
-    )
-    .await;
+    let ready = wait_for_http(&state.http_client, address, Duration::from_secs(5)).await;
 
     // The instance is not in the database yet, so the reaper would never find it
     if let Err(e) = ready {
@@ -158,21 +178,27 @@ async fn cold_boot_deployment(state: &AppState, deployment_id: &str) -> Result<u
 
     // Update database state to RUNNING
     sqlx::query(
-        "UPDATE deployments SET status = 'RUNNING', container_id = $1, internal_port = $2, last_accessed_at = CURRENT_TIMESTAMP WHERE id = $3",
+        "UPDATE deployments SET status = 'RUNNING', container_id = $1, address = $2, last_accessed_at = CURRENT_TIMESTAMP WHERE id = $3",
     )
     .bind(&instance_id)
-    .bind(assigned_port as i32)
+    .bind(address.to_string())
     .bind(deployment_id)
     .execute(&state.db)
     .await
     .map_err(|e| AppError(format!("Failed to update deployment state: {}", e)))?;
 
     println!(
-        "🚀 [ROUTER] Deployment {} awake with instance {} on port {}",
-        deployment_id, instance_id, assigned_port
+        "🚀 [ROUTER] Deployment {} awake with instance {} on {}",
+        deployment_id, instance_id, address
     );
 
-    Ok(assigned_port)
+    Ok(address)
+}
+
+fn parse_address(address: &str) -> Result<SocketAddr, AppError> {
+    address
+        .parse()
+        .map_err(|_| AppError(format!("Invalid instance address in database: {address}")))
 }
 
 pub async fn handle_proxy(
@@ -186,7 +212,7 @@ pub async fn handle_proxy(
 
     // 1. LOOKUP DEPLOYMENT STATE IN POSTGRESQL
     let deployment = sqlx::query(
-        "SELECT id, status, internal_port, memory_limit_mb FROM deployments WHERE subdomain = $1",
+        "SELECT id, status, container_id, address, memory_limit_mb FROM deployments WHERE subdomain = $1",
     )
     .bind(subdomain)
     .fetch_optional(&state.db)
@@ -194,16 +220,20 @@ pub async fn handle_proxy(
     .map_err(|e| AppError(e.to_string()))?;
 
     // 2. ORCHESTRATE RUNTIME LIFECYCLE
-    let mapped_port = if let Some(record) = deployment {
+    let target = if let Some(record) = deployment {
         let status: String = record.get("status");
-        let internal_port: Option<i32> = record.get("internal_port");
+        let address: Option<String> = record.get("address");
         let record_id: String = record.get("id");
         let memory_limit_mb: i32 = record.get("memory_limit_mb");
 
         if status == "RUNNING" {
-            if let Some(port) = internal_port {
-                let port = port as u16;
-                println!("⚡ [ROUTER] App is already running on port {}.", port);
+            let instance_id: Option<String> = record.get("container_id");
+            let alive = match &instance_id {
+                Some(id) => state.runtime.is_alive(id).await,
+                None => false,
+            };
+            if let Some(address) = address.filter(|_| alive) {
+                println!("⚡ [ROUTER] App is already running on {}.", address);
 
                 // Update timestamp asynchronously for the Reaper
                 let db = state.db.clone();
@@ -217,10 +247,12 @@ pub async fn handle_proxy(
                     .await;
                 });
 
-                port
+                parse_address(&address)?
             } else {
-                // RUNNING without port: trigger cold-start recovery
-                println!("⚠️ [ROUTER] Status is RUNNING but no internal port found. Rebooting...");
+                // The app exited, or the server restarted: trigger cold-start recovery
+                println!(
+                    "⚠️ [ROUTER] App is marked as running but its instance is gone. Rebooting..."
+                );
                 wake_deployment(&state, &record_id).await?
             }
         } else {
@@ -247,7 +279,7 @@ pub async fn handle_proxy(
 
     // 3. FORWARD THE REQUEST TO THE TARGET INSTANCE
     let path_and_query = req.uri().path_and_query().map(|x| x.as_str());
-    let target_url = build_target_url("127.0.0.1", mapped_port, path_and_query);
+    let target_url = build_target_url(target, path_and_query);
 
     let method = req.method().clone();
     let headers = req.headers().clone();
@@ -297,17 +329,13 @@ mod tests {
 
     #[test]
     fn test_build_target_url_variations() {
-        assert_eq!(
-            build_target_url("127.0.0.1", 3000, Some("/api/users?page=1")),
-            "http://127.0.0.1:3000/api/users?page=1"
-        );
-        assert_eq!(
-            build_target_url("172.19.0.2", 8080, Some("health")),
-            "http://172.19.0.2:8080/health"
-        );
-        assert_eq!(
-            build_target_url("127.0.0.1", 4000, None),
-            "http://127.0.0.1:4000"
-        );
+        let address = "10.231.0.2:3000".parse().unwrap();
+        for (path, expected) in [
+            (Some("/api?page=1"), "http://10.231.0.2:3000/api?page=1"),
+            (Some("health"), "http://10.231.0.2:3000/health"),
+            (None, "http://10.231.0.2:3000"),
+        ] {
+            assert_eq!(build_target_url(address, path), expected);
+        }
     }
 }
