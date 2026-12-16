@@ -6,12 +6,15 @@ use axum::{
 };
 use secrecy::ExposeSecret;
 use sqlx::Row;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
+use tokio::spawn;
 
 use crate::crypto::decrypt_secret;
+use crate::db::get_deployment_by_id;
 use crate::error::AppError;
-use crate::state::AppState;
+use crate::state::{AppState, ColdStart};
 
 /// Pure function: Extracts the clean subdomain hostname from the incoming HTTP Host header.
 /// Strips optional port specifications (e.g., `"my-app.localhost:8080"` -> `"my-app.localhost"`).
@@ -76,13 +79,48 @@ async fn fetch_and_decrypt_env_vars(state: &AppState, deployment_id: &str) -> Ve
     injected_env_vars
 }
 
+/// Wakes a deployment and returns its port. Concurrent calls share a single boot and its result.
+/// Runs in its own task, so a client that disconnects mid-boot cannot orphan the instance.
+async fn wake_deployment(state: &Arc<AppState>, deployment_id: &str) -> Result<u16, AppError> {
+    let state = state.clone();
+    let id = deployment_id.to_string();
+
+    spawn(async move {
+        let boot = cold_starts(&state).entry(id.clone()).or_default().clone();
+        let result = boot
+            .get_or_init(|| async { cold_boot_deployment(&state, &id).await.map_err(|e| e.0) })
+            .await
+            .clone();
+
+        // Forget this boot, but not a newer one that may have replaced it
+        let mut pending = cold_starts(&state);
+        if pending.get(&id).is_some_and(|p| Arc::ptr_eq(p, &boot)) {
+            pending.remove(&id);
+        }
+        result.map_err(AppError)
+    })
+    .await
+    .map_err(|e| AppError(format!("Cold start task failed: {}", e)))?
+}
+
+fn cold_starts(state: &AppState) -> MutexGuard<'_, HashMap<String, ColdStart>> {
+    state
+        .cold_starts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Helper: Performs cold boot for an asleep or unassigned deployment.
-async fn cold_boot_deployment(
-    state: &AppState,
-    deployment_id: &str,
-    image_name: &str,
-    memory_limit_mb: i64,
-) -> Result<u16, AppError> {
+async fn cold_boot_deployment(state: &AppState, deployment_id: &str) -> Result<u16, AppError> {
+    // Another request may have finished booting it since the caller looked
+    let deployment = get_deployment_by_id(&state.db, deployment_id)
+        .await
+        .map_err(|e| AppError(e.to_string()))?;
+    if let ("RUNNING", Some(port)) = (deployment.status.as_str(), deployment.internal_port) {
+        return Ok(port as u16);
+    }
+    let memory_limit_mb = i64::from(deployment.memory_limit_mb.unwrap_or(128));
+
     let injected_env_vars = fetch_and_decrypt_env_vars(state, deployment_id).await;
 
     // Nixpacks standard default port
@@ -91,7 +129,7 @@ async fn cold_boot_deployment(
     let (instance_id, assigned_port) = state
         .runtime
         .start_app(
-            image_name,
+            &deployment.image_name,
             target_internal_port,
             memory_limit_mb,
             injected_env_vars,
@@ -99,13 +137,24 @@ async fn cold_boot_deployment(
         .await?;
 
     // Probe the newly booted application
-    wait_for_http(
+    let ready = wait_for_http(
         &state.http_client,
         "127.0.0.1",
         assigned_port,
         Duration::from_secs(5),
     )
-    .await?;
+    .await;
+
+    // The instance is not in the database yet, so the reaper would never find it
+    if let Err(e) = ready {
+        if let Err(stop_err) = state.runtime.stop_app(&instance_id).await {
+            println!(
+                "⚠️ [ROUTER] Failed to stop unresponsive instance {}: {}",
+                instance_id, stop_err
+            );
+        }
+        return Err(e);
+    }
 
     // Update database state to RUNNING
     sqlx::query(
@@ -137,7 +186,7 @@ pub async fn handle_proxy(
 
     // 1. LOOKUP DEPLOYMENT STATE IN POSTGRESQL
     let deployment = sqlx::query(
-        "SELECT id, image_name, status, internal_port, memory_limit_mb FROM deployments WHERE subdomain = $1",
+        "SELECT id, status, internal_port, memory_limit_mb FROM deployments WHERE subdomain = $1",
     )
     .bind(subdomain)
     .fetch_optional(&state.db)
@@ -149,7 +198,6 @@ pub async fn handle_proxy(
         let status: String = record.get("status");
         let internal_port: Option<i32> = record.get("internal_port");
         let record_id: String = record.get("id");
-        let image_name: String = record.get("image_name");
         let memory_limit_mb: i32 = record.get("memory_limit_mb");
 
         if status == "RUNNING" {
@@ -173,8 +221,7 @@ pub async fn handle_proxy(
             } else {
                 // RUNNING without port: trigger cold-start recovery
                 println!("⚠️ [ROUTER] Status is RUNNING but no internal port found. Rebooting...");
-                cold_boot_deployment(&state, &record_id, &image_name, memory_limit_mb as i64)
-                    .await?
+                wake_deployment(&state, &record_id).await?
             }
         } else {
             // SLEEPING: Trigger cold-start
@@ -182,7 +229,7 @@ pub async fn handle_proxy(
                 "⏳ [ROUTER] App is asleep. Cold booting instance with {}MB RAM...",
                 memory_limit_mb
             );
-            cold_boot_deployment(&state, &record_id, &image_name, memory_limit_mb as i64).await?
+            wake_deployment(&state, &record_id).await?
         }
     } else {
         // NOT FOUND: Return 404

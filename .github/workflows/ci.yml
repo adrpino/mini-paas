@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  DATABASE_URL: postgres://paas_admin:supersecretpassword@localhost:5432/paas_state
+
+jobs:
+  # Every tool is available here, so a skipped test is a failure.
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PAAS_TEST_STRICT: "1"
+      NIXPACKS_VERSION: "1.41.0"
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: paas_admin
+          POSTGRES_PASSWORD: supersecretpassword
+          POSTGRES_DB: paas_state
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U paas_admin -d paas_state"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update Rust
+        run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
+      - name: Install Nixpacks
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/railwayapp/nixpacks/releases/download/v${NIXPACKS_VERSION}/nixpacks-v${NIXPACKS_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin" nixpacks
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: make lint
+      - run: make test
+
+  # GitHub's macOS runners have no Docker or KVM, so those tests skip.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update Rust
+        run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
+      - name: Install PostgreSQL and e2fsprogs
+        run: brew install postgresql@18 e2fsprogs
+      - name: Start PostgreSQL
+        run: |
+          export PATH="$(brew --prefix postgresql@18)/bin:$PATH"
+          initdb -D "$RUNNER_TEMP/pg" -U paas_admin --auth=trust
+          pg_ctl -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" -w start
+          createdb -h localhost -U paas_admin paas_state
+      - run: make lint
+      - run: make test

@@ -196,6 +196,19 @@ pub fn transmogrify_directory(source_dir: &Path, output_disk: &Path) -> Result<u
     Ok(disk_size_mb)
 }
 
+/// Deletes an extracted image. Images can contain read-only directories (e.g. `/nix/store`), whose
+/// contents cannot be deleted until they are made writable.
+fn remove_extracted_files(dir: &Path) {
+    let _ = Command::new("chmod").args(["-R", "u+w"]).arg(dir).output();
+    if let Err(e) = fs::remove_dir_all(dir) {
+        println!(
+            "⚠️ [TRANSMOGRIFIER] Failed to delete {}: {}",
+            dir.display(),
+            e
+        );
+    }
+}
+
 /// Transmogrifies a Docker image into a rootless ext4 MicroVM disk.
 /// Uses a temporary container export to extract files, then builds the disk.
 pub async fn transmogrify_docker_image(
@@ -220,7 +233,7 @@ pub async fn transmogrify_docker_image(
         .map_err(|e| AppError(format!("Failed to execute 'docker create': {}", e)))?;
 
     if !create_status.status.success() {
-        let _ = fs::remove_dir_all(&temp_extract_dir);
+        remove_extracted_files(&temp_extract_dir);
         let err = String::from_utf8_lossy(&create_status.stderr);
         return Err(AppError(format!("Docker create failed: {}", err.trim())));
     }
@@ -242,7 +255,7 @@ pub async fn transmogrify_docker_image(
     let _ = Command::new("docker").args(["rm", &temp_id]).output();
 
     if !export_status.status.success() {
-        let _ = fs::remove_dir_all(&temp_extract_dir);
+        remove_extracted_files(&temp_extract_dir);
         let err = String::from_utf8_lossy(&export_status.stderr);
         return Err(AppError(format!("Docker export failed: {}", err.trim())));
     }
@@ -251,7 +264,7 @@ pub async fn transmogrify_docker_image(
     let result = transmogrify_directory(&temp_extract_dir, output_disk);
 
     // 5. Cleanup temporary extracted files
-    let _ = fs::remove_dir_all(&temp_extract_dir);
+    remove_extracted_files(&temp_extract_dir);
 
     result
 }
@@ -285,6 +298,21 @@ mod tests {
     }
 
     #[test]
+    fn test_remove_extracted_files_handles_read_only_directories() {
+        let temp = tempdir().unwrap();
+        let extracted = temp.path().join("image");
+        let store = extracted.join("nix/store/pkg");
+        create_dir_all(&store).unwrap();
+        fs::write(store.join("lib.so"), "").unwrap();
+        let mut permissions = fs::metadata(&store).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&store, permissions).unwrap();
+
+        remove_extracted_files(&extracted);
+        assert!(!extracted.exists());
+    }
+
+    #[test]
     fn test_calculate_directory_size_nonexistent() {
         let path = Path::new("/nonexistent/directory/path/that/does/not/exist");
         let res = calculate_directory_size_bytes(path);
@@ -305,12 +333,11 @@ mod tests {
     }
 
     #[test]
-    fn test_find_mkfs_binary_exists() {
-        let bin = find_mkfs_binary();
-        assert!(
-            bin.is_ok(),
-            "find_mkfs_binary should find mkfs.ext4 on system: {:?}",
-            bin.err()
-        );
+    fn test_find_mkfs_binary_returns_file_or_install_hint() {
+        // e2fsprogs is optional on development machines (macOS does not ship it)
+        match find_mkfs_binary() {
+            Ok(bin) => assert!(bin.is_file()),
+            Err(e) => assert!(e.0.contains("e2fsprogs")),
+        }
     }
 }

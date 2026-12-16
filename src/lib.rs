@@ -7,6 +7,7 @@ pub mod error;
 pub mod panel;
 pub mod proxy;
 pub mod reaper;
+pub mod router;
 pub mod runtime;
 pub mod state;
 pub mod transmogrifier;

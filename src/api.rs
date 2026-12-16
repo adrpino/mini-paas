@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::archive::secure_extract;
 use crate::build::build_image;
 use crate::crypto::{encode_hex, encrypt_secret};
-use crate::db::create_stub_deployment;
+use crate::db::{claim_subdomain, create_stub_deployment, get_deployment_by_id};
 use crate::error::AppError;
 use crate::runtime::firecracker::sanitize_disk_name;
 use crate::state::AppState;
@@ -102,6 +102,16 @@ pub async fn deploy_handler(
         subdomain
     );
 
+    // Claim the subdomain before building, so a rejected deploy can never touch the owner's image
+    let claimed = claim_subdomain(&state.db, api_user.user_id, &subdomain)
+        .await
+        .map_err(|e| AppError(e.to_string()))?;
+    if claimed.user_id != Some(api_user.user_id) {
+        return Err(AppError(
+            "Forbidden: You do not own this subdomain".to_string(),
+        ));
+    }
+
     let deploy_id = Uuid::new_v4().to_string();
     let base_tmp = PathBuf::from("/tmp").join(&deploy_id);
     let archive_path = base_tmp.with_extension("tar.zst");
@@ -124,8 +134,8 @@ pub async fn deploy_handler(
     }
 
     // 3. Build image via Nixpacks
-    // Replace dots with underscores because Docker image names cannot contain dots
-    let image_name = format!("paas_app_{}", subdomain.replace(".", "_"));
+    // Named by deployment ID: names derived from the subdomain can collide ("my.app" and "my_app")
+    let image_name = format!("paas_app_{}", claimed.id);
 
     let build_result = build_image(&extract_dir, &image_name).await;
 
@@ -156,52 +166,25 @@ pub async fn deploy_handler(
         );
     }
 
-    // 5. Update Database
-    // Check if a deployment already exists for this subdomain
-    let existing =
-        sqlx::query("SELECT container_id, user_id FROM deployments WHERE subdomain = $1")
-            .bind(&subdomain)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError(e.to_string()))?;
-
-    if let Some(record) = existing {
-        let record_user_id: Option<Uuid> = record.get("user_id");
-        // Enforce Ownership
-        if record_user_id != Some(api_user.user_id) {
-            return Err(AppError(
-                "Forbidden: You do not own this subdomain".to_string(),
-            ));
-        }
-
-        let container_id_opt: Option<String> = record.get("container_id");
-        // If an old version of the app is running, kill it so the proxy boots the new version on next request
-        if let Some(container_id_string) = container_id_opt {
-            println!(
-                "[API] Stopping old container {} for {}",
-                container_id_string, subdomain
-            );
-            let _ = state.runtime.stop_app(&container_id_string).await;
-        }
-
-        // Update the state to SLEEPING
-        sqlx::query(
-            "UPDATE deployments SET image_name = $1, status = 'SLEEPING', container_id = NULL, internal_port = NULL WHERE subdomain = $2"
-        )
-        .bind(&image_name)
-        .bind(&subdomain)
-        .execute(&state.db).await.map_err(|e| AppError(e.to_string()))?;
-    } else {
-        // Insert a brand new deployment, tying it to the user who deployed it
-        sqlx::query(
-            "INSERT INTO deployments (id, user_id, subdomain, image_name, status) VALUES ($1, $2, $3, $4, 'SLEEPING')"
-        )
-        .bind(&deploy_id)
-        .bind(api_user.user_id)
-        .bind(&subdomain)
-        .bind(&image_name)
-        .execute(&state.db).await.map_err(|e| AppError(e.to_string()))?;
+    // 5. If an old version of the app is running, kill it so the proxy boots the new version on next request.
+    // Looked up again because the app may have been started or stopped during the build.
+    let current = get_deployment_by_id(&state.db, &claimed.id)
+        .await
+        .map_err(|e| AppError(e.to_string()))?;
+    if let Some(container_id) = current.container_id {
+        println!(
+            "[API] Stopping old container {} for {}",
+            container_id, subdomain
+        );
+        let _ = state.runtime.stop_app(&container_id).await;
     }
+
+    sqlx::query(
+        "UPDATE deployments SET image_name = $1, status = 'SLEEPING', container_id = NULL, internal_port = NULL WHERE id = $2"
+    )
+    .bind(&image_name)
+    .bind(&claimed.id)
+    .execute(&state.db).await.map_err(|e| AppError(e.to_string()))?;
 
     println!("[API] Deployment successful for {}", subdomain);
     Ok((

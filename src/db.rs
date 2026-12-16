@@ -77,9 +77,61 @@ pub async fn get_user_by_email(pool: &PgPool, email: &str) -> Result<Option<User
         .await
 }
 
-pub async fn get_all_deployments(pool: &PgPool) -> Result<Vec<Deployment>, sqlx::Error> {
-    sqlx::query_as::<_, Deployment>("SELECT * FROM deployments ORDER BY subdomain ASC")
-        .fetch_all(pool)
+/// Lists the deployments a user may manage: their own, or all of them for admins.
+pub async fn get_deployments_for_user(
+    pool: &PgPool,
+    user_id: uuid::Uuid,
+) -> Result<Vec<Deployment>, sqlx::Error> {
+    sqlx::query_as::<_, Deployment>(
+        r#"
+        SELECT * FROM deployments
+        WHERE user_id = $1 OR EXISTS (SELECT 1 FROM users WHERE id = $1 AND is_admin)
+        ORDER BY subdomain ASC
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Fetches a deployment only if the user may manage it (owner or admin).
+pub async fn get_deployment_for_user(
+    pool: &PgPool,
+    id: &str,
+    user_id: uuid::Uuid,
+) -> Result<Option<Deployment>, sqlx::Error> {
+    sqlx::query_as::<_, Deployment>(
+        r#"
+        SELECT * FROM deployments
+        WHERE id = $1
+          AND (user_id = $2 OR EXISTS (SELECT 1 FROM users WHERE id = $2 AND is_admin))
+        "#,
+    )
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Registers the subdomain for the user if it is free, and returns whichever deployment holds it.
+/// The caller must check `user_id` on the result.
+pub async fn claim_subdomain(
+    pool: &PgPool,
+    user_id: uuid::Uuid,
+    subdomain: &str,
+) -> Result<Deployment, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO deployments (id, user_id, subdomain, image_name, status) VALUES ($1, $2, $3, 'none', 'PENDING') ON CONFLICT (subdomain) DO NOTHING"
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(user_id)
+    .bind(subdomain)
+    .execute(pool)
+    .await?;
+
+    sqlx::query_as::<_, Deployment>("SELECT * FROM deployments WHERE subdomain = $1")
+        .bind(subdomain)
+        .fetch_one(pool)
         .await
 }
 
@@ -88,17 +140,6 @@ pub async fn get_deployment_by_id(pool: &PgPool, id: &str) -> Result<Deployment,
         .bind(id)
         .fetch_one(pool)
         .await
-}
-
-pub async fn get_container_id(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
-    // Need to define a small throwaway struct or use query_scalar for single columns
-    let record: Option<String> =
-        sqlx::query_scalar("SELECT container_id FROM deployments WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-
-    Ok(record)
 }
 
 pub async fn set_deployment_sleeping(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
@@ -225,9 +266,14 @@ pub async fn add_env_var(
     Ok(())
 }
 
-pub async fn delete_env_var(pool: &PgPool, id: uuid::Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM environment_variables WHERE id = $1")
+pub async fn delete_env_var(
+    pool: &PgPool,
+    deployment_id: &str,
+    id: uuid::Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM environment_variables WHERE id = $1 AND deployment_id = $2")
         .bind(id)
+        .bind(deployment_id)
         .execute(pool)
         .await?;
     Ok(())

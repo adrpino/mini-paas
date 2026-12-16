@@ -31,6 +31,8 @@ To achieve the highest degree of security, predictability, and simplicity, we by
 
 ### The End-to-End Workflow & Migration Progress
 
+> **Note:** The phases below are implemented as components, but the engine does not run apps end to end yet. See [Firecracker Status](README.md#firecracker-status) for the remaining gaps.
+
 - [x] **Phase 0: Runtime Decoupling & The Mock-First Strategy** *(Completed)*
 - [x] **Phase A: Image Building & Transmogrification (Rootless Ext4)** *(Completed)*
 - [x] **Phase B: Process & VM Lifecycle Management (Firecracker REST Daemon)** *(Completed)*

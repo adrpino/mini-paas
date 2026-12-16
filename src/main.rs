@@ -1,30 +1,24 @@
-mod api;
-mod archive;
-mod build;
-mod crypto;
-mod db;
-mod error;
-mod panel;
-mod proxy;
-mod reaper;
-mod runtime;
-mod state;
-mod transmogrifier;
-
-use axum::{
-    Router,
-    extract::DefaultBodyLimit,
-    routing::{any, post},
-};
+use std::env::var;
 use std::sync::Arc;
-use tower_sessions::{Expiry, SessionManagerLayer};
-use tower_sessions_sqlx_store::PostgresStore;
+use tokio::net::TcpListener;
 
-use crate::api::{create_app_handler, deploy_handler, env_sync_handler};
-use crate::db::{run_migrations, seed_admin};
-use crate::proxy::handle_proxy;
-use crate::reaper::start_reaper;
-use crate::state::AppState;
+use mini_paas::db::{run_migrations, seed_admin};
+use mini_paas::error::AppError;
+use mini_paas::reaper::start_reaper;
+use mini_paas::router::build_router;
+use mini_paas::state::AppState;
+
+const DEFAULT_PORT: u16 = 8080;
+
+/// Pure function: Parses the `PAAS_PORT` setting, falling back to the default when it is unset.
+fn parse_port(value: Option<&str>) -> Result<u16, AppError> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_PORT),
+        Some(port) => port
+            .parse()
+            .map_err(|_| AppError(format!("PAAS_PORT is not a valid port: {port}"))),
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -54,37 +48,29 @@ async fn main() {
     start_reaper(state.db.clone(), state.runtime.clone());
     println!("🧹 Reaper initialized. Monitoring for idle containers...");
 
-    // Configure Session Store for the Panel
-    let session_store = PostgresStore::new(state.db.clone());
-    let session_layer = SessionManagerLayer::new(session_store)
-        .with_secure(false) // Set to true if using HTTPS in prod
-        .with_expiry(Expiry::OnInactivity(time::Duration::days(1)));
+    let app = build_router(state);
 
-    // Define the Management API routes
-    let api_routes = Router::new()
-        .route("/apps/{subdomain}", post(create_app_handler))
-        .route("/deploy/{subdomain}", post(deploy_handler))
-        .route("/env/{subdomain}", post(env_sync_handler))
-        // 50MB hard limit for zip uploads (Defense against fat payloads)
-        .layer(DefaultBodyLimit::max(50 * 1024 * 1024));
-
-    // Build our main router
-    let app = Router::new()
-        // Map exact trailing slash to non-trailing slash seamlessly
-        .route(
-            "/panel/",
-            axum::routing::get(|| async { axum::response::Redirect::permanent("/panel") }),
-        )
-        .nest("/panel", panel::routes())
-        .layer(session_layer) // Apply sessions to the panel
-        // Mount the API routes
-        .nest("/api", api_routes)
-        // Catch all other traffic and forward to the proxy
-        .fallback(any(handle_proxy))
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await.unwrap();
-    println!("🎧 Listening for traffic on http://0.0.0.0:8080");
+    let port = parse_port(var("PAAS_PORT").ok().as_deref()).expect("Invalid configuration");
+    let listener = TcpListener::bind(("0.0.0.0", port))
+        .await
+        .unwrap_or_else(|e| {
+            panic!("Cannot listen on port {port} ({e}). Set PAAS_PORT to use another.")
+        });
+    println!("🎧 Listening for traffic on http://0.0.0.0:{port}");
 
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_port() {
+        assert_eq!(parse_port(None).unwrap(), DEFAULT_PORT);
+        assert_eq!(parse_port(Some("")).unwrap(), DEFAULT_PORT);
+        assert_eq!(parse_port(Some("9090")).unwrap(), 9090);
+        assert!(parse_port(Some("99999")).is_err());
+        assert!(parse_port(Some("http")).is_err());
+    }
 }

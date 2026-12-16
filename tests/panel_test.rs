@@ -1,0 +1,162 @@
+mod common;
+
+use common::{TestApp, TestUser};
+use mini_paas::runtime::{AppRuntime, mock::LocalMockRuntime};
+use reqwest::StatusCode;
+use sqlx::query_scalar;
+
+const HOST: &str = "panel-app.localhost";
+
+struct Fixture {
+    app: TestApp<LocalMockRuntime>,
+    owner: TestUser,
+    other: TestUser,
+    path: String,
+}
+
+impl Fixture {
+    /// One running app, its owner, and an unrelated non-admin user.
+    async fn new() -> Option<Self> {
+        let app = TestApp::start(LocalMockRuntime::new()).await?;
+        let owner = app.create_user(false).await;
+        let other = app.create_user(false).await;
+        let id = app.insert_sleeping_app(Some(&owner), HOST, "img").await;
+        assert_eq!(app.visit(HOST).await.status(), StatusCode::OK);
+        Some(Self {
+            path: format!("/panel/deployments/{id}"),
+            app,
+            owner,
+            other,
+        })
+    }
+
+    async fn status(&self) -> Option<String> {
+        self.app.deployment(HOST).await.map(|d| d.status)
+    }
+
+    async fn secret_count(&self) -> i64 {
+        query_scalar("SELECT COUNT(*) FROM environment_variables")
+            .fetch_one(&self.app.db.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn page(&self, user: &TestUser, path: &str) -> (StatusCode, String) {
+        let response = self
+            .app
+            .get(path)
+            .header("Cookie", &user.cookie)
+            .send()
+            .await
+            .unwrap();
+        (response.status(), response.text().await.unwrap())
+    }
+}
+
+#[tokio::test]
+async fn test_dashboard_requires_login() {
+    let Some(app) = TestApp::start(LocalMockRuntime::new()).await else {
+        return;
+    };
+    let response = app.get("/panel").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()["location"], "/panel/login");
+}
+
+#[tokio::test]
+async fn test_owner_can_manage_app() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    assert!(f.page(&f.owner, "/panel").await.1.contains(HOST));
+
+    let secrets = format!("{}/secrets", f.path);
+    f.app
+        .submit(&f.owner, &secrets, "key_name=TOKEN&secret_value=x")
+        .await;
+    assert_eq!(f.secret_count().await, 1);
+    assert!(f.page(&f.owner, &secrets).await.1.contains("TOKEN"));
+
+    let stop = format!("{}/stop", f.path);
+    assert_eq!(
+        f.app.submit(&f.owner, &stop, "").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.status().await.as_deref(), Some("SLEEPING"));
+    assert_eq!(f.app.runtime.active_instances_count().await, 0);
+
+    // Deleting an app that is not running must work too
+    let delete = format!("{}/delete", f.path);
+    assert_eq!(
+        f.app.submit(&f.owner, &delete, "").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(f.status().await, None);
+}
+
+#[tokio::test]
+async fn test_admin_can_manage_any_app() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let admin = f.app.create_user(true).await;
+    assert!(f.page(&admin, "/panel").await.1.contains(HOST));
+    f.app
+        .submit(&admin, &format!("{}/delete", f.path), "")
+        .await;
+    assert_eq!(f.status().await, None);
+}
+
+#[tokio::test]
+async fn test_non_owner_cannot_see_or_change_app() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let secrets = format!("{}/secrets", f.path);
+    f.app
+        .submit(&f.owner, &secrets, "key_name=TOKEN&secret_value=x")
+        .await;
+    let secret_id: String = query_scalar("SELECT id::text FROM environment_variables")
+        .fetch_one(&f.app.db.pool)
+        .await
+        .unwrap();
+
+    let (status, dashboard) = f.page(&f.other, "/panel").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!dashboard.contains(HOST));
+    assert!(!f.page(&f.other, &secrets).await.0.is_success());
+
+    for (path, form) in [
+        (format!("{}/stop", f.path), ""),
+        (secrets.clone(), "key_name=INJECTED&secret_value=x"),
+        (format!("{secrets}/{secret_id}/delete"), ""),
+        (format!("{}/delete", f.path), ""),
+    ] {
+        let response = f.app.submit(&f.other, &path, form).await;
+        assert!(
+            response.status().is_server_error() || response.status().is_client_error(),
+            "{path} returned {}",
+            response.status()
+        );
+    }
+
+    // A secret cannot be deleted through an app the user does own either
+    let own_id = f
+        .app
+        .insert_sleeping_app(Some(&f.other), "other.localhost", "img")
+        .await;
+    f.app
+        .submit(
+            &f.other,
+            &format!("/panel/deployments/{own_id}/secrets/{secret_id}/delete"),
+            "",
+        )
+        .await;
+
+    assert_eq!(f.status().await.as_deref(), Some("RUNNING"));
+    assert_eq!(f.secret_count().await, 1);
+    assert_eq!(f.app.runtime.active_instances_count().await, 1);
+
+    let container = f.app.deployment(HOST).await.unwrap().container_id.unwrap();
+    f.app.runtime.stop_app(&container).await.unwrap();
+}

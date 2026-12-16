@@ -2,7 +2,9 @@ use reqwest::Client;
 use secrecy::SecretString;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::OnceCell;
 
 use crate::error::AppError;
 use crate::runtime::{
@@ -10,12 +12,25 @@ use crate::runtime::{
     mock::LocalMockRuntime,
 };
 
+/// Returns `DATABASE_URL`, defaulting to the docker-compose database on `PAAS_DB_PORT` (5432).
+pub fn database_url() -> String {
+    std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        let port = std::env::var("PAAS_DB_PORT").unwrap_or_else(|_| "5432".to_string());
+        format!("postgres://paas_admin:supersecretpassword@localhost:{port}/paas_state")
+    })
+}
+
+/// Outcome of a cold start, shared by every request that waits for it: the port or an error message.
+pub type ColdStart = Arc<OnceCell<Result<u16, String>>>;
+
 /// The shared state passed to all Axum routes.
 pub struct AppState {
     pub http_client: Client,
     pub runtime: Arc<dyn AppRuntime>,
     pub db: PgPool,
     pub master_key: SecretString,
+    /// Cold starts in progress, by deployment ID.
+    pub cold_starts: Mutex<HashMap<String, ColdStart>>,
 }
 
 impl AppState {
@@ -44,9 +59,7 @@ impl AppState {
         };
 
         // 2. Connect to PostgreSQL
-        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-            "postgres://paas_admin:supersecretpassword@localhost:5432/paas_state".to_string()
-        });
+        let database_url = database_url();
 
         let db = PgPoolOptions::new()
             .max_connections(10)
@@ -54,16 +67,10 @@ impl AppState {
             .await
             .map_err(|e| AppError(format!("Failed to connect to PostgreSQL: {}", e)))?;
 
-        Ok(Self {
-            http_client: Client::new(),
-            runtime,
-            db,
-            master_key,
-        })
+        Ok(Self::new_with_runtime(runtime, db, master_key))
     }
 
     /// Creates an AppState with an explicitly provided runtime (useful for tests and mocks).
-    #[allow(dead_code)]
     pub fn new_with_runtime(
         runtime: Arc<dyn AppRuntime>,
         db: PgPool,
@@ -74,6 +81,7 @@ impl AppState {
             runtime,
             db,
             master_key,
+            cold_starts: Mutex::default(),
         }
     }
 }
