@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -65,7 +66,24 @@ fn save_config(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
+/// Loads the saved config. `PAAS_SERVER_URL` overrides the server, and `paas login` saves it.
 fn load_config() -> Config {
+    let mut config = load_saved_config();
+    if let Ok(server_url) = std::env::var("PAAS_SERVER_URL") {
+        config.server_url = server_url.trim_end_matches('/').to_string();
+    }
+    config
+}
+
+/// Pure function: Builds the public URL of an app, which is served on the server's own port.
+fn app_url(server_url: &str, subdomain: &str) -> String {
+    match Url::parse(server_url).ok().and_then(|url| url.port()) {
+        Some(port) => format!("http://{subdomain}:{port}"),
+        None => format!("http://{subdomain}"),
+    }
+}
+
+fn load_saved_config() -> Config {
     let path = get_config_path();
     if !path.exists() {
         return Config {
@@ -261,7 +279,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if res.status().is_success() {
                 println!("✅ Deployment successful!");
-                println!("🌐 Your app will be live at: http://{}", project.subdomain);
+                println!(
+                    "🌐 Your app will be live at: {}",
+                    app_url(&config.server_url, &project.subdomain)
+                );
             } else {
                 let err = res.text().await?;
                 eprintln!("❌ Deployment failed: {}", err);
@@ -284,6 +305,18 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         let decoded: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(config, decoded);
+    }
+
+    #[test]
+    fn test_app_url_uses_the_server_port() {
+        assert_eq!(
+            app_url("http://localhost:9090", "my-app.localhost"),
+            "http://my-app.localhost:9090"
+        );
+        assert_eq!(
+            app_url("https://paas.example.com", "my-app.example.com"),
+            "http://my-app.example.com"
+        );
     }
 
     #[test]

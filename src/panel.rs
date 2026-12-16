@@ -95,7 +95,6 @@ impl IntoResponse for AuthError {
     }
 }
 
-#[allow(dead_code)]
 pub struct AuthenticatedUser {
     pub user_id: String,
 }
@@ -120,6 +119,20 @@ where
 
         Ok(AuthenticatedUser { user_id })
     }
+}
+
+/// Fetches a deployment, failing unless the user owns it or is an admin.
+async fn authorized_deployment(
+    state: &AppState,
+    user: &AuthenticatedUser,
+    deployment_id: &str,
+) -> Result<Deployment, AppError> {
+    let user_uuid = uuid::Uuid::parse_str(&user.user_id).map_err(|e| AppError(e.to_string()))?;
+
+    db::get_deployment_for_user(&state.db, deployment_id, user_uuid)
+        .await
+        .map_err(|e| AppError(e.to_string()))?
+        .ok_or_else(|| AppError("Deployment not found".to_string()))
 }
 
 // --- Handlers ---
@@ -174,9 +187,10 @@ async fn handle_logout(session: Session) -> impl IntoResponse {
 
 async fn show_dashboard(
     State(state): State<Arc<AppState>>,
-    _user: AuthenticatedUser, // Extractor enforces login!
+    user: AuthenticatedUser, // Extractor enforces login!
 ) -> Result<impl IntoResponse, AppError> {
-    let deployments = db::get_all_deployments(&state.db)
+    let user_uuid = uuid::Uuid::parse_str(&user.user_id).map_err(|e| AppError(e.to_string()))?;
+    let deployments = db::get_deployments_for_user(&state.db, user_uuid)
         .await
         .map_err(|e| AppError(e.to_string()))?;
 
@@ -201,13 +215,11 @@ async fn create_app(
 async fn stop_deployment(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    _user: AuthenticatedUser,
+    user: AuthenticatedUser,
 ) -> Result<impl IntoResponse, AppError> {
     // 1. Get container ID & Stop Docker container
-    if let Some(cid) = db::get_container_id(&state.db, &id)
-        .await
-        .map_err(|e| AppError(e.to_string()))?
-    {
+    let deployment = authorized_deployment(&state, &user, &id).await?;
+    if let Some(cid) = deployment.container_id {
         let _ = state.runtime.stop_app(&cid).await;
 
         // 2. Update DB state
@@ -228,13 +240,11 @@ async fn stop_deployment(
 async fn delete_deployment(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    _user: AuthenticatedUser,
+    user: AuthenticatedUser,
 ) -> Result<impl IntoResponse, AppError> {
     // 1. Get container ID & Stop Docker container
-    if let Some(cid) = db::get_container_id(&state.db, &id)
-        .await
-        .map_err(|e| AppError(e.to_string()))?
-    {
+    let deployment = authorized_deployment(&state, &user, &id).await?;
+    if let Some(cid) = deployment.container_id {
         let _ = state.runtime.stop_app(&cid).await;
     }
 
@@ -332,11 +342,9 @@ async fn revoke_api_key(
 async fn show_secrets(
     State(state): State<Arc<AppState>>,
     Path(deployment_id): Path<String>,
-    _user: AuthenticatedUser,
+    user: AuthenticatedUser,
 ) -> Result<impl IntoResponse, AppError> {
-    let deployment = db::get_deployment_by_id(&state.db, &deployment_id)
-        .await
-        .map_err(|e| AppError(e.to_string()))?;
+    let deployment = authorized_deployment(&state, &user, &deployment_id).await?;
 
     let env_vars = db::get_env_vars(&state.db, &deployment_id)
         .await
@@ -354,9 +362,11 @@ async fn show_secrets(
 async fn create_secret(
     State(state): State<Arc<AppState>>,
     Path(deployment_id): Path<String>,
-    _user: AuthenticatedUser,
+    user: AuthenticatedUser,
     Form(form): Form<CreateSecretForm>,
 ) -> Result<impl IntoResponse, AppError> {
+    authorized_deployment(&state, &user, &deployment_id).await?;
+
     // Encrypt the secret before saving
     let (ciphertext, nonce) = crypto::encrypt_secret(&state.master_key, &form.secret_value)?;
 
@@ -376,11 +386,12 @@ async fn create_secret(
 async fn delete_secret(
     State(state): State<Arc<AppState>>,
     Path((deployment_id, secret_id)): Path<(String, String)>,
-    _user: AuthenticatedUser,
+    user: AuthenticatedUser,
 ) -> Result<impl IntoResponse, AppError> {
+    authorized_deployment(&state, &user, &deployment_id).await?;
     let secret_uuid = uuid::Uuid::parse_str(&secret_id).map_err(|e| AppError(e.to_string()))?;
 
-    db::delete_env_var(&state.db, secret_uuid)
+    db::delete_env_var(&state.db, &deployment_id, secret_uuid)
         .await
         .map_err(|e| AppError(e.to_string()))?;
 

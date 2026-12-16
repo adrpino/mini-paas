@@ -1,11 +1,21 @@
+mod common;
+
+use axum::{Router, http::StatusCode, routing::any};
+use common::{Tool, kernel_path, missing_image, missing_tools, write_script};
 use mini_paas::runtime::AppRuntime;
 use mini_paas::runtime::firecracker::{
     FirecrackerRuntime, find_firecracker_binary, format_kernel_boot_args, is_kvm_available,
     sanitize_disk_name,
 };
 use mini_paas::runtime::network::NetworkMode;
+use mini_paas::transmogrifier::transmogrify_docker_image;
+use reqwest::get;
+use std::fs::write;
 use std::path::PathBuf;
+use std::time::Duration;
 use tempfile::tempdir;
+use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::time::sleep;
 
 #[test]
 fn test_pure_format_kernel_boot_args() {
@@ -140,45 +150,98 @@ async fn test_firecracker_start_fails_gracefully_when_kvm_missing() {
     );
 }
 
-#[tokio::test]
-async fn test_firecracker_lifecycle_when_kvm_available() {
-    if !is_kvm_available() {
-        println!(
-            "⚠️ Skipping full Firecracker boot test: Hardware KVM (/dev/kvm) not detected (Expected on native macOS)."
-        );
+/// Boots an app image the way a deploy does and checks that the guest is still alive afterwards.
+/// A guest that panics makes Firecracker exit, which closes its API socket.
+async fn assert_app_image_boots(network_mode: NetworkMode) {
+    let image = "alpine:latest";
+    if missing_tools(&[Tool::Docker, Tool::Mkfs, Tool::Kvm, Tool::Firecracker])
+        || missing_image(image)
+    {
         return;
     }
-
-    let fc_bin = find_firecracker_binary();
-    if fc_bin.is_err() {
-        println!("⚠️ Skipping full Firecracker boot test: firecracker binary not in PATH.");
-        return;
-    }
-
-    let kernel_path = std::env::var("FIRECRACKER_KERNEL_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/opt/mini-paas/kernels/vmlinux"));
-
-    if !kernel_path.exists() {
-        println!(
-            "⚠️ Skipping full Firecracker boot test: vmlinux kernel not found at {}.",
-            kernel_path.display()
-        );
-        return;
-    }
-
     let temp = tempdir().unwrap();
     let disks = temp.path().join("disks");
     let sockets = temp.path().join("sockets");
-
     let runtime = FirecrackerRuntime::with_config(
-        fc_bin.unwrap(),
-        kernel_path,
-        disks,
-        sockets,
-        NetworkMode::KernelTap,
+        find_firecracker_binary().unwrap(),
+        kernel_path(),
+        disks.clone(),
+        sockets.clone(),
+        network_mode,
     )
     .unwrap();
+    let disk = disks.join(format!("{}.ext4", sanitize_disk_name(image)));
+    transmogrify_docker_image(image, &disk).await.unwrap();
 
-    assert_eq!(runtime.active_vm_count().await, 0);
+    let (id, _) = runtime
+        .start_app(image, "3000/tcp", 128, vec![])
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(5)).await;
+    let alive = UnixStream::connect(sockets.join(format!("{id}.socket")))
+        .await
+        .is_ok();
+    runtime.stop_app(&id).await.unwrap();
+    assert!(alive, "the microVM shut down right after booting");
+}
+
+#[tokio::test]
+#[ignore = "known bug: boots with init=/init, but app disks have no /init, so the kernel panics"]
+async fn test_app_image_boots() {
+    assert_app_image_boots(NetworkMode::Disabled).await;
+}
+
+#[tokio::test]
+#[ignore = "known bug: the default slirp mode never creates the network device it attaches"]
+async fn test_app_image_boots_with_default_network() {
+    assert_app_image_boots(NetworkMode::default()).await;
+}
+
+/// The proxy forwards to 127.0.0.1:<returned port>, so that port must belong to the microVM.
+#[tokio::test]
+#[ignore = "known bug: returns the guest's port number, which is not reachable on the host"]
+async fn test_returned_port_is_not_another_host_service() {
+    if missing_tools(&[Tool::Kvm]) {
+        return;
+    }
+    let temp = tempdir().unwrap();
+
+    // Stub Firecracker: the test serves the API socket and accepts every call.
+    let api_socket = temp.path().join("api.sock");
+    let api = UnixListener::bind(&api_socket).unwrap();
+    let api_app = Router::new().fallback(any(|| async { StatusCode::NO_CONTENT }));
+    tokio::spawn(async move { axum::serve(api, api_app).await.unwrap() });
+    let binary = temp.path().join("firecracker");
+    write_script(
+        &binary,
+        &format!("ln -s '{}' \"$2\"\nexec sleep 30", api_socket.display()),
+    );
+
+    // An unrelated host service that happens to use the guest app's port number.
+    let unrelated = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let guest_port = unrelated.local_addr().unwrap().port();
+    let unrelated_app = Router::new().fallback(any(|| async { "unrelated host service" }));
+    tokio::spawn(async move { axum::serve(unrelated, unrelated_app).await.unwrap() });
+
+    let disks = temp.path().join("disks");
+    let runtime = FirecrackerRuntime::with_config(
+        binary,
+        temp.path().join("vmlinux"),
+        disks.clone(),
+        temp.path().join("sockets"),
+        NetworkMode::Disabled,
+    )
+    .unwrap();
+    write(disks.join("img.ext4"), "").unwrap();
+    let (id, port) = runtime
+        .start_app("img", &format!("{guest_port}/tcp"), 128, vec![])
+        .await
+        .unwrap();
+    runtime.stop_app(&id).await.unwrap();
+
+    let body = match get(format!("http://127.0.0.1:{port}")).await {
+        Ok(response) => response.text().await.unwrap(),
+        Err(_) => String::new(),
+    };
+    assert_ne!(body, "unrelated host service");
 }

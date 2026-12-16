@@ -64,7 +64,7 @@ test-net:
 	cargo test --test network_test -- --nocapture
 
 test-proxy:
-	cargo test --test proxy_firecracker_test -- --nocapture
+	cargo test --test proxy_test -- --nocapture
 
 lint:
 	cargo fmt --check

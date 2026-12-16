@@ -261,6 +261,7 @@ impl AppRuntime for FirecrackerRuntime {
         let child = tokio::process::Command::new(&self.firecracker_bin)
             .arg("--api-sock")
             .arg(&socket_path)
+            .kill_on_drop(true) // Do not orphan the process if a later boot step fails
             .spawn()
             .map_err(|e| AppError(format!("Failed to spawn firecracker process: {}", e)))?;
 

@@ -1,6 +1,9 @@
+mod common;
+
+use common::{Tool, missing_image, missing_tools};
 use mini_paas::transmogrifier::{
     DEFAULT_PADDING_PERCENT, MIN_EXT4_SIZE_MB, calculate_directory_size_bytes,
-    calculate_disk_size_mb, create_ext4_disk_from_dir, find_mkfs_binary, transmogrify_directory,
+    calculate_disk_size_mb, create_ext4_disk_from_dir, transmogrify_directory,
     transmogrify_docker_image,
 };
 use std::fs::{create_dir_all, write};
@@ -8,17 +11,10 @@ use std::path::Path;
 use tempfile::tempdir;
 
 #[test]
-fn test_find_mkfs_binary() {
-    let bin = find_mkfs_binary();
-    assert!(
-        bin.is_ok(),
-        "mkfs.ext4/mke2fs binary should be found: {:?}",
-        bin.err()
-    );
-}
-
-#[test]
 fn test_transmogrify_basic_directory() {
+    if missing_tools(&[Tool::Mkfs]) {
+        return;
+    }
     let source = tempdir().unwrap();
     let output = tempdir().unwrap();
     let disk_path = output.path().join("app.ext4");
@@ -59,6 +55,9 @@ fn test_transmogrify_basic_directory() {
 
 #[test]
 fn test_transmogrify_empty_directory() {
+    if missing_tools(&[Tool::Mkfs]) {
+        return;
+    }
     let source = tempdir().unwrap();
     let output = tempdir().unwrap();
     let disk_path = output.path().join("empty_app.ext4");
@@ -72,6 +71,9 @@ fn test_transmogrify_empty_directory() {
 
 #[test]
 fn test_transmogrify_special_characters_and_spaces() {
+    if missing_tools(&[Tool::Mkfs]) {
+        return;
+    }
     let source = tempdir().unwrap();
     let output = tempdir().unwrap();
     let disk_path = output.path().join("special_chars.ext4");
@@ -114,6 +116,9 @@ fn test_transmogrify_nonexistent_directory_fails() {
 
 #[test]
 fn test_transmogrify_overwrites_existing_disk() {
+    if missing_tools(&[Tool::Mkfs]) {
+        return;
+    }
     let source = tempdir().unwrap();
     let output = tempdir().unwrap();
     let disk_path = output.path().join("overwrite.ext4");
@@ -167,6 +172,9 @@ fn test_calculate_directory_size_bytes_corner_cases() {
 
 #[test]
 fn test_create_ext4_disk_from_dir_custom_size() {
+    if missing_tools(&[Tool::Mkfs]) {
+        return;
+    }
     let source = tempdir().unwrap();
     let output = tempdir().unwrap();
     let disk_path = output.path().join("custom_size.ext4");
@@ -187,26 +195,13 @@ fn test_create_ext4_disk_from_dir_custom_size() {
 
 #[tokio::test]
 async fn test_transmogrify_docker_image_if_available() {
-    // Check if docker daemon is running
-    let docker_available = std::process::Command::new("docker")
-        .arg("info")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if !docker_available {
-        println!("⚠️ Skipping Docker image transmogrification test: Docker daemon not running.");
+    let image_name = "alpine:latest";
+    if missing_tools(&[Tool::Docker, Tool::Mkfs]) || missing_image(image_name) {
         return;
     }
 
     let output = tempdir().unwrap();
     let disk_path = output.path().join("docker_image.ext4");
-
-    // Use a lightweight base image like alpine
-    let image_name = "alpine:latest";
-    let _ = std::process::Command::new("docker")
-        .args(["pull", image_name])
-        .output();
 
     let result = transmogrify_docker_image(image_name, &disk_path).await;
     assert!(

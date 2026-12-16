@@ -1,6 +1,8 @@
 # Mini-PaaS
 
-A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full lifecycle of web applications using hardware-isolated **Firecracker MicroVMs**, a rootless **`ext4` Disk Transmogrifier**, **Nixpacks** zero-config builds, and an asynchronous reverse proxy with transparent **scale-to-zero** and **sub-100ms cold-starts**.
+A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full lifecycle of web applications using **Nixpacks** zero-config builds, sandboxed **Docker** containers, and an asynchronous reverse proxy with transparent **scale-to-zero** and cold starts on demand.
+
+> **Status:** Docker is the default and only engine that runs real apps today. Hardware-isolated **Firecracker MicroVMs** are in development and [cannot run apps yet](#firecracker-status).
 
 ---
 
@@ -10,15 +12,12 @@ A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full 
 [ Developer CLI / Web UI ]
             │ (1. Deploy code tarball)
             ▼
-   [ Nixpacks Builder ] ──> [ OCI Container Image ]
+   [ Nixpacks Builder ] ──> [ OCI Container Image ] ──> [ Rootfs Disk: app.ext4 ]
+                                   │                     (for Firecracker, experimental)
+                                   ▼ (2. Cold start on first request)
+[ Incoming Request ] ──► [ Axum Reverse Proxy ] ──► [ Docker Container :3000 ]
                                    │
-                                   ▼ (2. Rootless Transmogrifier: mkfs.ext4 -d)
-                        [ Rootfs Disk: app.ext4 ]
-                                   │
-                                   ▼ (3. Firecracker REST Daemon / UNIX Socket)
-[ Incoming Request ] ──► [ Axum Reverse Proxy ] ──► [ MicroVM (vmlinux Guest Kernel:3000) ]
-                                   │
-                                   ▼ (4. Idle for >5 mins)
+                                   ▼ (3. Idle for >5 mins)
                            [ Reaper Daemon ] (Scale to Zero)
 ```
 
@@ -27,11 +26,11 @@ A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full 
 ## Key Features
 
 * **Multi-Engine Execution (`AppRuntime`):**
-  * **Firecracker Runtime (`src/runtime/firecracker.rs`):** Military-grade hardware virtualization isolating untrusted tenant code inside dedicated Linux guest kernels via KVM.
+  * **Docker Runtime (`src/runtime/docker.rs`, default):** Containers with dropped capabilities, no privilege escalation, and memory and process limits.
   * **Local Mock Runtime (`src/runtime/mock.rs`):** Ultra-fast, in-process TCP runtime for sub-50ms local development on macOS without Docker or KVM.
-  * **Docker Runtime (`src/runtime/docker.rs`):** Containerized execution fallback for standard environments.
-* **The Image Transmogrifier (`src/transmogrifier.rs`):** Automatically converts OCI/Docker images into bootable, rootless `ext4` MicroVM virtual hard drives using `mkfs.ext4 -d`.
-* **MicroVM Networking (`src/runtime/network.rs`):** Point-to-point `/30` subnets (`172.19.0.0/16`), deterministic MAC generation (`06:xx:...`), and automated RAII TAP device lifecycle guards.
+  * **Firecracker Runtime (`src/runtime/firecracker.rs`, experimental):** Isolates each app inside its own Linux guest kernel via KVM.
+* **The Image Transmogrifier (`src/transmogrifier.rs`):** Automatically converts OCI/Docker images into `ext4` MicroVM disks, without root, using `mkfs.ext4 -d`.
+* **MicroVM Networking (`src/runtime/network.rs`, experimental):** Point-to-point `/30` subnets (`172.19.0.0/16`), deterministic MAC generation (`06:xx:...`), and automated RAII TAP device lifecycle guards.
 * **Dynamic Routing & Scale-to-Zero (`src/proxy.rs` & `src/reaper.rs`):** Subdomain-based proxying with automatic cold-starts on incoming requests and automatic teardown of idle instances.
 * **Zero-Config Builds (Nixpacks):** Automated language and runtime detection (Node.js, Python, Rust, Go, etc.) without requiring Dockerfiles.
 * **Military-Grade Secret Encryption (`src/crypto.rs`):** Environment variables encrypted at rest with **ChaCha20-Poly1305** and protected in RAM with zeroizing `SecretString`.
@@ -43,10 +42,10 @@ A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full 
 
 * **Rust:** Latest stable toolchain (`rustup update`).
 * **PostgreSQL:** Version 14+ (or start instantly with `make up`).
-* **`e2fsprogs`:** Required for rootless `mkfs.ext4` disk generation:
+* **`e2fsprogs`:** Used for `mkfs.ext4` microVM disk generation (deploys to Docker work without it):
   * **macOS:** `brew install e2fsprogs`
   * **Linux:** `sudo apt-get install e2fsprogs`
-* **Docker / Rancher Desktop:** Used as a one-time build tool by Nixpacks.
+* **Docker / Rancher Desktop:** Used by Nixpacks to build images and by the default runtime to run apps.
 * **Nixpacks:** Install via `cargo install nixpacks` or `brew install nixpacks`.
 * **Lima (Optional for Apple Silicon Macs):** `brew install lima` (for testing real nested KVM microVMs on macOS).
 
@@ -62,17 +61,23 @@ make up
 # Run the server (migrations and admin user are seeded automatically)
 make dev
 ```
-The server listens on `http://0.0.0.0:8080`.
+The server listens on `http://0.0.0.0:8080`, with the dashboard at `/panel`. Unless configured otherwise, the admin login is `admin@example.com` / `admin`. If a port is taken, export `PAAS_PORT` (server) or `PAAS_DB_PORT` (PostgreSQL container) before running the `make` commands:
+```bash
+export PAAS_PORT=9090 PAAS_DB_PORT=5433
+```
 
 ### 2. Environment Configuration
 Create a `.env` file (optional, sensible defaults provided):
 ```env
-DATABASE_URL=postgres://paas_admin:supersecretpassword@localhost:5432/paas_state
+PAAS_PORT=8080
+PAAS_DB_PORT=5432     # Used by docker-compose and the default DATABASE_URL
+# DATABASE_URL=postgres://user:password@host:5432/db  # Only for another database
 PAAS_MASTER_KEY=01234567890123456789012345678901
-PAAS_RUNTIME=mock  # Options: mock, docker, firecracker
+PAAS_RUNTIME=docker  # Options: docker, mock (fake responses, no Docker needed), firecracker (experimental)
 ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=secure-password
 ```
+The server and docker-compose read this file; the tests only read exported variables.
 
 ---
 
@@ -87,7 +92,7 @@ make down          # Stop PostgreSQL container
 make db-reset      # Wipe DB volume and re-initialize fresh instance
 
 # Testing & Quality
-make test          # Run entire test suite (49+ automated tests)
+make test          # Run entire test suite (skips tests whose tools are missing)
 make test-mock     # Run fast in-process mock runtime tests (<100ms)
 make test-disk     # Run rootless ext4 transmogrifier tests
 make test-fc       # Run Firecracker lifecycle tests
@@ -95,10 +100,12 @@ make test-net      # Run microVM networking and IP allocation tests
 make test-proxy    # Run proxy cold-start and reaper lifecycle tests
 make lint          # Run cargo fmt check and clippy (-D warnings)
 make fmt           # Auto-format all Rust code
+make clean         # Remove build artifacts and temporary disks
 
 # Local Apple Silicon MicroVM Sandbox (Lima)
 make vm-provision  # Automatically provision Lima VM with kernel & Firecracker
 make vm-up         # Start Lima development VM
+make vm-down       # Stop Lima development VM
 make vm-shell      # Open interactive shell inside Lima VM
 ```
 
@@ -116,6 +123,11 @@ sudo cp target/release/paas /usr/local/bin/
 Generate an API key from the Web Dashboard at `http://localhost:8080/panel`:
 ```bash
 paas login
+```
+
+If the server is not on `http://localhost:8080`, set its address once when logging in:
+```bash
+PAAS_SERVER_URL=http://localhost:9090 paas login
 ```
 
 ### 3. Initialize & Deploy an App
@@ -140,7 +152,8 @@ Access your application live at `http://my-app.localhost:8080`!
 ```
 mini-paas/
 ├── src/
-│   ├── main.rs              # Server entry point and route definitions
+│   ├── main.rs              # Server entry point
+│   ├── router.rs            # Route table shared by the server and the tests
 │   ├── lib.rs               # Library root exposing core modules
 │   ├── proxy.rs             # Reverse proxy, health prober & cold-start routing
 │   ├── reaper.rs            # Scale-to-zero background garbage collector
@@ -160,8 +173,9 @@ mini-paas/
 │   │   └── docker.rs        # Bollard-based Docker runtime engine
 │   └── bin/
 │       └── cli.rs           # Developer CLI implementation (`paas`)
+├── migrations/              # SQLx database migrations
 ├── templates/               # Server-side Askama HTML templates
-├── tests/                   # 49+ integration, unit, mock, and lifecycle tests
+├── tests/                   # Integration tests and shared harness (tests/common)
 ├── scripts/
 │   └── setup_lima.sh        # One-click Lima KVM provisioner for Apple Silicon
 ├── firecracker_migration.md # Architectural blueprint & migration roadmap
@@ -178,4 +192,10 @@ The project enforces zero-warning compliance across formatting, linting, and tes
 ```bash
 make lint && make test
 ```
-All 49 unit and integration tests pass in ~4 seconds.
+Tests that need PostgreSQL, Docker, Nixpacks, `mkfs.ext4` or KVM are skipped when those are missing. Set `PAAS_TEST_STRICT=1` to fail instead of skipping. CI runs the suite on Linux (strict) and macOS.
+
+### Firecracker Status
+`PAAS_RUNTIME=firecracker` cannot run apps yet. The remaining gaps each have an ignored test; run them with `cargo test -- --ignored`:
+* App disks have no `/init`, so the guest kernel panics at boot.
+* The default network mode never creates the network device it attaches.
+* The proxy connects to `127.0.0.1`, where the microVM is not reachable.
