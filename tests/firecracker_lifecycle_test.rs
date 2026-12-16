@@ -334,6 +334,9 @@ async fn test_deployed_node_app_runs_in_a_microvm() {
 
     let deployed = app.deploy(&user, host, &files).await;
     assert_eq!(deployed.status(), StatusCode::OK);
+    // The app runs from its disk, and the image has a new name on every run, so do not keep it
+    let image = app.deployment(host).await.unwrap().image_name;
+    assert!(command_succeeds("docker", &["rmi", &image]));
 
     for round in ["cold start", "after sleeping"] {
         let response = app.visit(host).await;
