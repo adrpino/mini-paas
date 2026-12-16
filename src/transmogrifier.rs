@@ -1,6 +1,7 @@
 use std::fs::{self, create_dir_all, remove_file, rename};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
 use crate::error::AppError;
@@ -236,6 +237,14 @@ pub async fn transmogrify_docker_image(
     image_name: &str,
     output_disk: &Path,
 ) -> Result<u64, AppError> {
+    let (image_name, output_disk) = (image_name.to_string(), output_disk.to_path_buf());
+    // Takes many seconds, during which the server would not answer anyone
+    spawn_blocking(move || convert_image(&image_name, &output_disk))
+        .await
+        .map_err(|e| AppError(format!("Disk generation task failed: {e}")))?
+}
+
+fn convert_image(image_name: &str, output_disk: &Path) -> Result<u64, AppError> {
     let config = inspect_image(image_name)?;
     let temp_id = format!("paas-export-{}", Uuid::new_v4());
     let temp_extract_dir = std::env::temp_dir().join(format!("paas-extract-{}", temp_id));

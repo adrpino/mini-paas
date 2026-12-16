@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+
+{% block title %}Settings - Mini-PaaS{% endblock %}
+
+{% block content %}
+<style>
+    .field {
+        margin-bottom: 1.5rem;
+    }
+
+    .field label {
+        display: block;
+        margin-bottom: 0.5rem;
+        font-size: 0.875rem;
+        font-weight: 500;
+    }
+
+    .field input {
+        width: 10rem;
+        padding: 0.5rem;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        box-sizing: border-box;
+    }
+
+    .field p {
+        margin: 0.5rem 0 0;
+        color: var(--text-muted);
+        font-size: 0.875rem;
+    }
+</style>
+
+<div style="display: flex; gap: 1rem; align-items: center; margin-bottom: 2rem;">
+    <h1 style="margin: 0;">Settings: {{ deployment.subdomain }}</h1>
+    <a href="/panel" style="color: var(--text-muted); text-decoration: none;">&larr; Back to Dashboard</a>
+</div>
+
+<div class="card">
+    {% if let Some(message) = error %}
+    <p role="alert" style="margin-top: 0; color: #c53030;">{{ message }}</p>
+    {% endif %}
+    <form method="POST" action="/panel/deployments/{{ deployment.id }}/settings">
+        <div class="field">
+            <label for="memory_mb">Memory (MB)</label>
+            <input type="number" id="memory_mb" name="memory_mb" value="{{ settings.memory_mb }}" min="{{ MIN_MEMORY_MB }}" max="{{ MAX_MEMORY_MB }}" required>
+            <p>An app that needs more is stopped. Changing this puts the app to sleep, and it wakes up with the new amount on its next visit.</p>
+        </div>
+        <div class="field">
+            <label for="start_timeout_secs">Start timeout (seconds)</label>
+            <input type="number" id="start_timeout_secs" name="start_timeout_secs" value="{{ settings.start_timeout_secs }}" min="{{ MIN_START_TIMEOUT_SECS }}" max="{{ MAX_START_TIMEOUT_SECS }}" required>
+            <p>How long the app may take to answer after it starts, before that counts as a failure.</p>
+        </div>
+        <button type="submit" class="btn btn-primary">Save</button>
+    </form>
+</div>
+{% endblock %}

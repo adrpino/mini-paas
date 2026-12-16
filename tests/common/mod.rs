@@ -323,7 +323,7 @@ impl<R: AppRuntime + 'static> TestApp<R> {
         image: &str,
     ) -> String {
         let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO deployments (id, user_id, subdomain, image_name, status) VALUES ($1, $2, $3, $4, 'SLEEPING')")
+        sqlx::query("INSERT INTO deployments (id, user_id, subdomain, image_name, status, start_timeout_secs) VALUES ($1, $2, $3, $4, 'SLEEPING', 5)")
             .bind(&id)
             .bind(owner.map(|o| o.id))
             .bind(host)

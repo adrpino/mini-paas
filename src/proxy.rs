@@ -1,11 +1,10 @@
 use axum::{
     body::{Body, HttpBody},
     extract::{Request, State},
-    http::StatusCode,
+    http::{StatusCode, header::UPGRADE},
     response::Response,
 };
 use reqwest::{Body as RequestBody, Client};
-use secrecy::ExposeSecret;
 use sqlx::Row;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -17,17 +16,14 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::crypto::decrypt_secret;
-use crate::db::get_deployment_by_id;
+use crate::db::{get_deployment_by_id, record_visit};
 use crate::error::AppError;
-use crate::lifecycle::stop_instance;
-use crate::state::{AppState, ColdStart};
+use crate::lifecycle::{start_instance, stop_instance};
+use crate::state::{AppState, ColdStart, Instance};
+use crate::tunnel::{ClientSide, open_tunnel};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
-
-/// The port apps must listen on, which they are told in `PORT`.
-const APP_PORT: u16 = 3000;
 
 /// Pure function: Extracts the clean subdomain hostname from the incoming HTTP Host header.
 /// Strips optional port specifications (e.g., `"my-app.localhost:8080"` -> `"my-app.localhost"`).
@@ -76,32 +72,9 @@ pub async fn wait_for_http(
     })
 }
 
-/// Helper: Fetches and decrypts environment variables for a deployment from the database.
-async fn fetch_and_decrypt_env_vars(state: &AppState, deployment_id: &str) -> Vec<String> {
-    let mut injected_env_vars = Vec::new();
-    let encrypted_rows = sqlx::query_as::<_, (String, Vec<u8>, Vec<u8>)>(
-        "SELECT key_name, encrypted_value, nonce FROM environment_variables WHERE deployment_id = $1",
-    )
-    .bind(deployment_id)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-
-    for row in encrypted_rows {
-        if let Ok(secret) = decrypt_secret(&state.master_key, &row.1, &row.2) {
-            injected_env_vars.push(format!("{}={}", row.0, secret.expose_secret()));
-        }
-    }
-
-    injected_env_vars
-}
-
-/// Wakes a deployment and returns its address. Concurrent calls share a single boot and its result.
+/// Wakes a deployment and returns its instance. Concurrent calls share a single boot and its result.
 /// Runs in its own task, so a client that disconnects mid-boot cannot orphan the instance.
-async fn wake_deployment(
-    state: &Arc<AppState>,
-    deployment_id: &str,
-) -> Result<SocketAddr, AppError> {
+async fn wake_deployment(state: &Arc<AppState>, deployment_id: &str) -> Result<Instance, AppError> {
     let state = state.clone();
     let id = deployment_id.to_string();
 
@@ -131,10 +104,7 @@ fn cold_starts(state: &AppState) -> MutexGuard<'_, HashMap<String, ColdStart>> {
 }
 
 /// Helper: Performs cold boot for an asleep or unassigned deployment.
-async fn cold_boot_deployment(
-    state: &AppState,
-    deployment_id: &str,
-) -> Result<SocketAddr, AppError> {
+async fn cold_boot_deployment(state: &AppState, deployment_id: &str) -> Result<Instance, AppError> {
     let _lock = state.locks.lock(deployment_id).await;
     // Another request may have finished booting it since the caller looked
     let deployment = get_deployment_by_id(&state.db, deployment_id)
@@ -146,82 +116,25 @@ async fn cold_boot_deployment(
         if let Some(address) = &deployment.address
             && state.runtime.is_alive(instance_id).await
         {
-            return parse_address(address);
+            return Ok(Instance {
+                id: instance_id.clone(),
+                address: parse_address(address)?,
+            });
         }
         // It crashed or lost its address: free what it still holds before replacing it
-        let stopped = stop_instance(
-            &state.db,
-            state.runtime.as_ref(),
-            deployment_id,
-            instance_id,
-        )
-        .await;
-        if let Err(e) = stopped {
+        if let Err(e) = stop_instance(state, deployment_id, instance_id).await {
             println!("⚠️ [ROUTER] Failed to clean up instance {instance_id}: {e}");
         }
     }
-    let memory_limit_mb = i64::from(deployment.memory_limit_mb.unwrap_or(128));
 
-    let mut env_vars = fetch_and_decrypt_env_vars(state, deployment_id).await;
-    // Any other value would make the app unreachable
-    env_vars.retain(|variable| !variable.starts_with("PORT="));
-    env_vars.push(format!("PORT={APP_PORT}"));
-
-    let (instance_id, address) = state
-        .runtime
-        .start_app(
-            &deployment.image_name,
-            &format!("{APP_PORT}/tcp"),
-            memory_limit_mb,
-            env_vars,
-        )
-        .await?;
-
-    // Until it is in the database, nothing else could ever stop this instance
-    if let Err(e) = register_when_ready(state, deployment_id, &instance_id, address).await {
-        let stopped = stop_instance(
-            &state.db,
-            state.runtime.as_ref(),
-            deployment_id,
-            &instance_id,
-        )
-        .await;
-        if let Err(stop_err) = stopped {
-            println!(
-                "⚠️ [ROUTER] Failed to stop unresponsive instance {}: {}",
-                instance_id, stop_err
-            );
-        }
-        return Err(e);
-    }
-
+    let instance = start_instance(state, &deployment, &deployment.image_name)
+        .await
+        .map_err(|failure| failure.error)?;
     println!(
-        "🚀 [ROUTER] Deployment {} awake with instance {} on {}",
-        deployment_id, instance_id, address
+        "🚀 [ROUTER] Deployment {deployment_id} awake with instance {} on {}",
+        instance.id, instance.address
     );
-
-    Ok(address)
-}
-
-/// Waits for a new instance to respond and marks its deployment as running.
-async fn register_when_ready(
-    state: &AppState,
-    deployment_id: &str,
-    instance_id: &str,
-    address: SocketAddr,
-) -> Result<(), AppError> {
-    wait_for_http(&state.http_client, address, Duration::from_secs(5)).await?;
-
-    sqlx::query(
-        "UPDATE deployments SET status = 'RUNNING', container_id = $1, address = $2, last_accessed_at = CURRENT_TIMESTAMP WHERE id = $3",
-    )
-    .bind(instance_id)
-    .bind(address.to_string())
-    .bind(deployment_id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| AppError(format!("Failed to update deployment state: {}", e)))?;
-    Ok(())
+    Ok(instance)
 }
 
 fn parse_address(address: &str) -> Result<SocketAddr, AppError> {
@@ -249,34 +162,32 @@ pub async fn handle_proxy(
     .map_err(|e| AppError(e.to_string()))?;
 
     // 2. ORCHESTRATE RUNTIME LIFECYCLE
-    let target = if let Some(record) = deployment {
+    let (record_id, instance) = if let Some(record) = deployment {
         let status: String = record.get("status");
         let address: Option<String> = record.get("address");
         let record_id: String = record.get("id");
         let memory_limit_mb: i32 = record.get("memory_limit_mb");
 
-        if status == "RUNNING" {
+        let instance = if status == "RUNNING" {
             let instance_id: Option<String> = record.get("container_id");
             let alive = match &instance_id {
                 Some(id) => state.runtime.is_alive(id).await,
                 None => false,
             };
-            if let Some(address) = address.filter(|_| alive) {
+            if let (Some(id), Some(address), true) = (instance_id, address, alive) {
                 println!("⚡ [ROUTER] App is already running on {}.", address);
 
                 // Update timestamp asynchronously for the Reaper
                 let db = state.db.clone();
                 let dep_id = record_id.clone();
-                tokio::spawn(async move {
-                    let _ = sqlx::query(
-                        "UPDATE deployments SET last_accessed_at = CURRENT_TIMESTAMP WHERE id = $1",
-                    )
-                    .bind(dep_id)
-                    .execute(&db)
-                    .await;
+                spawn(async move {
+                    let _ = record_visit(&db, &dep_id).await;
                 });
 
-                parse_address(&address)?
+                Instance {
+                    id,
+                    address: parse_address(&address)?,
+                }
             } else {
                 // The app exited, or the server restarted: trigger cold-start recovery
                 println!(
@@ -291,7 +202,8 @@ pub async fn handle_proxy(
                 memory_limit_mb
             );
             wake_deployment(&state, &record_id).await?
-        }
+        };
+        (record_id, instance)
     } else {
         // NOT FOUND: Return 404
         println!(
@@ -308,17 +220,21 @@ pub async fn handle_proxy(
 
     // 3. FORWARD THE REQUEST TO THE TARGET INSTANCE
     let path_and_query = req.uri().path_and_query().map(|x| x.as_str());
-    let target_url = build_target_url(target, path_and_query);
+    let target_url = build_target_url(instance.address, path_and_query);
 
     let method = req.method().clone();
     let headers = req.headers().clone();
+
+    // Subscribed first, so stopping the app is noticed from here on
+    let wants_tunnel = headers.contains_key(UPGRADE);
+    let stopped = wants_tunnel.then(|| state.stopped.subscribe());
+    let (parts, body) = req.into_parts();
 
     // Passed on as it arrives: an upload held in memory could exhaust it
     let mut proxy_req = state
         .http_client
         .request(method, &target_url)
         .headers(headers);
-    let body = req.into_body();
     if !body.is_end_stream() {
         proxy_req = proxy_req.body(RequestBody::wrap_stream(body.into_data_stream()));
     }
@@ -329,6 +245,15 @@ pub async fn handle_proxy(
 
     for (name, value) in proxy_res.headers() {
         response_builder = response_builder.header(name, value);
+    }
+
+    // WebSockets and the like: the connection now belongs to the visitor and the app
+    if let Some(stopped) = stopped
+        && proxy_res.status() == StatusCode::SWITCHING_PROTOCOLS
+    {
+        let client = ClientSide::new(parts.extensions);
+        open_tunnel(state, record_id, instance, client, proxy_res, stopped);
+        return Ok(response_builder.body(Body::empty()).unwrap());
     }
 
     let stream = proxy_res.bytes_stream();

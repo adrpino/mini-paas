@@ -55,9 +55,27 @@ pub fn clean_log(bytes: &[u8]) -> String {
     text
 }
 
+/// Pure function: Cuts off what the guest kernel prints when an app exits. It is the first process
+/// of its microVM, which the kernel reports as a crash of its own, hiding the app's last words.
+pub fn without_exit_report(log: &str) -> &str {
+    let Some(report) = log.find("Kernel panic - not syncing: Attempted to kill init!") else {
+        return log;
+    };
+    let line_start = log[..report].rfind('\n').map_or(0, |newline| newline + 1);
+    &log[..line_start]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_without_exit_report_keeps_what_the_app_printed() {
+        let report = "[    0.47] Kernel panic - not syncing: Attempted to kill init! exitcode=0x100\n[    0.47] Call Trace:\n";
+        assert_eq!(without_exit_report(&format!("boom\n{report}")), "boom\n");
+        assert_eq!(without_exit_report(report), "");
+        assert_eq!(without_exit_report("running\n"), "running\n");
+    }
 
     #[test]
     fn test_clean_log_removes_terminal_codes() {

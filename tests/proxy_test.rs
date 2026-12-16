@@ -33,7 +33,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, copy},
     join,
     net::{TcpListener, TcpStream},
     spawn,
@@ -474,4 +474,98 @@ async fn test_readiness_check_works_with_one_connection_at_a_time() {
     wait_for_http(&Client::new(), address, Duration::from_secs(2))
         .await
         .unwrap();
+}
+
+/// Starts a server that switches protocols when asked to, then sends back whatever it receives.
+async fn start_upgrading_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    spawn(async move {
+        loop {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            spawn(async move {
+                let request = read_head(&mut connection).await;
+                if !request.contains("upgrade: websocket") {
+                    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    let _ = connection.write_all(response).await;
+                    return;
+                }
+                let response = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                    Upgrade: websocket\r\nSec-WebSocket-Accept: test\r\n\r\nhello";
+                connection.write_all(response).await.unwrap();
+                let (mut reader, mut writer) = connection.split();
+                let _ = copy(&mut reader, &mut writer).await;
+            });
+        }
+    });
+    address
+}
+
+/// Reads until the end of the HTTP headers. Returns an empty text if the connection closes first.
+async fn read_head(connection: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        match connection.read_u8().await {
+            Ok(byte) => head.push(byte),
+            Err(_) => return String::new(),
+        }
+    }
+    String::from_utf8(head).unwrap().to_lowercase()
+}
+
+async fn receive(connection: &mut TcpStream, expected: &[u8]) {
+    let mut received = vec![0; expected.len()];
+    timeout(Duration::from_secs(5), connection.read_exact(&mut received))
+        .await
+        .expect("nothing arrived")
+        .unwrap();
+    assert_eq!(received, expected);
+}
+
+#[tokio::test]
+async fn test_websockets_reach_the_app_until_it_stops() {
+    let runtime = FixedAddressRuntime(start_upgrading_server().await);
+    let Some(app) = TestApp::start(runtime).await else {
+        return;
+    };
+    let host = "chat.localhost";
+    let id = app.insert_sleeping_app(None, host, "chat").await;
+    let connect = async || {
+        let mut socket = TcpStream::connect(app.addr).await.unwrap();
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+            Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGVzdA==\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let head = read_head(&mut socket).await;
+        assert!(head.starts_with("http/1.1 101 "), "{head}");
+        assert!(head.contains("sec-websocket-accept: test"), "{head}");
+        socket
+    };
+
+    // The first one also wakes the app up
+    let (mut first, mut second) = (connect().await, connect().await);
+    for socket in [&mut first, &mut second] {
+        receive(socket, b"hello").await;
+        socket.write_all(b"\x00\xffdata").await.unwrap();
+        receive(socket, b"\x00\xffdata").await;
+    }
+
+    // One visitor leaving does not affect the other
+    drop(first);
+    second.write_all(b"still here").await.unwrap();
+    receive(&mut second, b"still here").await;
+
+    // This app's server keeps its side open, like a microVM that just disappears
+    delete_app(&app.state, &id).await.unwrap();
+    let closed = timeout(Duration::from_secs(5), second.read(&mut [0; 16])).await;
+    assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+    let all_closed = async {
+        while app.state.stopped.receiver_count() > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), all_closed)
+        .await
+        .expect("a closed connection is still remembered");
 }

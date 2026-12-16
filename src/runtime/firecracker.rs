@@ -21,7 +21,7 @@ use super::AppRuntime;
 use super::guest::{INIT_PATH, write_env_disk};
 use super::network::{NetworkLease, NetworkPool};
 use crate::error::AppError;
-use crate::logs::LogBuffer;
+use crate::logs::{LogBuffer, without_exit_report};
 
 /// Pure function: Checks whether Linux KVM hardware virtualization (/dev/kvm) is present and accessible.
 pub fn is_kvm_available() -> bool {
@@ -54,9 +54,20 @@ pub fn disk_path(disks_dir: &Path, image_name: &str) -> PathBuf {
     disks_dir.join(format!("{}.ext4", sanitize_disk_name(image_name)))
 }
 
-/// Deletes the disk generated from an image, and unfinished ones from interrupted deploys.
-pub fn remove_disks(disks_dir: &Path, image_name: &str) -> Result<(), AppError> {
-    let prefix = format!("{}.", sanitize_disk_name(image_name));
+/// Deletes the disks generated from any version of an image, including unfinished ones from
+/// interrupted deploys, except that of the version to keep.
+pub fn remove_disks(
+    disks_dir: &Path,
+    image_repository: &str,
+    keep: Option<&str>,
+) -> Result<(), AppError> {
+    let repository = sanitize_disk_name(image_repository);
+    let kept_path = keep.map(|image| disk_path(disks_dir, image));
+    let is_unused = |path: &Path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let rest = name.strip_prefix(&repository);
+        rest.is_some_and(|rest| rest.starts_with(['.', '_'])) && kept_path.as_deref() != Some(path)
+    };
     let entries = match read_dir(disks_dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -68,7 +79,7 @@ pub fn remove_disks(disks_dir: &Path, image_name: &str) -> Result<(), AppError> 
         }
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(&prefix)
+        if is_unused(&entry.path())
             && let Err(e) = remove_file(entry.path())
             && e.kind() != ErrorKind::NotFound
         {
@@ -393,7 +404,8 @@ impl AppRuntime for FirecrackerRuntime {
 
     async fn logs(&self, instance_id: &str) -> Option<String> {
         let vms = self.active_vms.lock().await;
-        vms.get(instance_id).map(|vm| vm.logs.text())
+        vms.get(instance_id)
+            .map(|vm| without_exit_report(&vm.logs.text()).to_string())
     }
 
     fn boots_from_disk(&self) -> bool {
@@ -416,14 +428,28 @@ mod tests {
     #[test]
     fn test_remove_disks_only_touches_that_image() {
         let dir = tempdir().unwrap();
-        for name in ["app.ext4", "app.x.partial", "app2.ext4"] {
+        for name in [
+            "app.ext4",
+            "app_v1.ext4",
+            "app_v2.ext4",
+            "app_v2.x.partial",
+            "app2.ext4",
+        ] {
             write(dir.path().join(name), "").unwrap();
         }
-        remove_disks(dir.path(), "app").unwrap();
-        let left: Vec<_> = read_dir(dir.path()).unwrap().flatten().collect();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].file_name(), "app2.ext4");
-        remove_disks(&dir.path().join("missing"), "app").unwrap();
+        let left = || {
+            let files = read_dir(dir.path()).unwrap().flatten();
+            let mut names: Vec<_> = files
+                .map(|f| f.file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        remove_disks(dir.path(), "app", Some("app:v2")).unwrap();
+        assert_eq!(left(), ["app2.ext4", "app_v2.ext4"]);
+        remove_disks(dir.path(), "app", None).unwrap();
+        assert_eq!(left(), ["app2.ext4"]);
+        remove_disks(&dir.path().join("missing"), "app", None).unwrap();
     }
 
     #[test]
