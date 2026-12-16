@@ -35,9 +35,11 @@ This document establishes development conventions, architectural rules, and codi
 
 ### Rule 4: Leave Nothing Behind
 * Whatever starts, stops or replaces an app's instance must hold its lock (`state.locks.lock(id)`), so no instance is forgotten.
-* Stop instances with `stop_instance()`, which keeps their logs.
+* Start instances with `start_instance()` and stop them with `stop_instance()`, which keeps their logs and closes their open connections.
 * Anything new that an app occupies (files, images, rows) must be deleted by `delete_app()` in `src/lifecycle.rs`.
+* Every deploy has its own image and disk. Never change or delete those of the running version before the new one answers.
 * Never hold uploads or app output in memory without a limit.
+* Run slow blocking work (files, `std::process`) in `spawn_blocking`. On a normal task it freezes the server for everyone.
 
 ---
 
@@ -117,8 +119,10 @@ Do this at the end of the task, not between builds, because the next build has t
 * **`src/transmogrifier.rs`:** Rootless OCI-to-ext4 bootable MicroVM disk generator (`mkfs.ext4 -d`).
 * **`src/proxy.rs`:** Dynamic reverse proxy with automated cold-start handling.
 * **`src/reaper.rs`:** Background scale-to-zero garbage collection daemon.
-* **`src/lifecycle.rs`:** Per-app locks, stopping instances, and deleting apps with everything they occupy.
+* **`src/lifecycle.rs`:** Per-app locks, starting and stopping instances, and deleting apps with everything they occupy.
 * **`src/logs.rs`:** Size-limited buffer and clean-up of app output.
+* **`src/settings.rs`:** Memory and start timeout of each app, with their limits.
+* **`src/tunnel.rs`:** WebSockets and other connections that outlive their request.
 * **`src/crypto.rs`:** ChaCha20-Poly1305 encryption for environment variable secrets.
 * **`src/db.rs`:** PostgreSQL migrations runner, admin seeding, models, and queries.
 * **`src/state.rs`:** Shared application state (`AppState`) with dependency-injected runtime.

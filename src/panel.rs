@@ -17,7 +17,11 @@ use crate::crypto::{self, encode_hex};
 use crate::db::{self, ApiKeyRow, Deployment, EnvVarRow, InstanceLogs};
 
 use crate::error::AppError;
-use crate::lifecycle::{delete_app, stop_instance};
+use crate::lifecycle::{delete_app, put_to_sleep};
+use crate::settings::{
+    AppSettings, MAX_MEMORY_MB, MAX_START_TIMEOUT_SECS, MIN_MEMORY_MB, MIN_START_TIMEOUT_SECS,
+    SettingsChange, apply_settings,
+};
 use crate::state::AppState;
 
 // --- Askama Templates ---
@@ -62,6 +66,14 @@ struct LogsTemplate {
     current: Option<String>,
     /// Output of the instance that stopped last.
     previous: Option<InstanceLogs>,
+}
+
+#[derive(Template)]
+#[template(path = "settings.html")]
+struct SettingsTemplate {
+    deployment: Deployment,
+    settings: AppSettings,
+    error: Option<String>,
 }
 
 // --- Forms ---
@@ -238,15 +250,10 @@ async fn stop_deployment(
         .await
         .map_err(|e| AppError(e.to_string()))?;
     if let Some(cid) = deployment.container_id {
-        stop_instance(&state.db, state.runtime.as_ref(), &id, &cid).await?;
-
-        // 2. Update DB state
-        db::set_deployment_sleeping(&state.db, &id)
-            .await
-            .map_err(|e| AppError(e.to_string()))?;
+        put_to_sleep(&state, &id, &cid).await?;
     }
 
-    // 3. Fetch updated row and render HTMX fragment
+    // 2. Fetch updated row and render HTMX fragment
     let updated_dep = db::get_deployment_by_id(&state.db, &id)
         .await
         .map_err(|e| AppError(e.to_string()))?;
@@ -293,6 +300,48 @@ async fn show_logs(
     .render()
     .unwrap();
     Ok(Html(html).into_response())
+}
+
+async fn show_settings(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    user: AuthenticatedUser,
+) -> Result<impl IntoResponse, AppError> {
+    let deployment = authorized_deployment(&state, &user, &id).await?;
+    let html = SettingsTemplate {
+        settings: AppSettings::of(&deployment),
+        deployment,
+        error: None,
+    }
+    .render()
+    .unwrap();
+    Ok(Html(html))
+}
+
+async fn change_settings(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    user: AuthenticatedUser,
+    Form(change): Form<SettingsChange>,
+) -> Result<Response, AppError> {
+    let deployment = authorized_deployment(&state, &user, &id).await?;
+    let current = AppSettings::of(&deployment);
+    match current.with(change) {
+        Ok(settings) => {
+            apply_settings(&state, &id, settings).await?;
+            Ok(Redirect::to("/panel").into_response())
+        }
+        Err(message) => {
+            let html = SettingsTemplate {
+                deployment,
+                settings: current,
+                error: Some(message),
+            }
+            .render()
+            .unwrap();
+            Ok((StatusCode::BAD_REQUEST, Html(html)).into_response())
+        }
+    }
 }
 
 // --- API Key Handlers ---
@@ -445,6 +494,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/deployments/{id}/stop", post(stop_deployment))
         .route("/deployments/{id}/delete", post(delete_deployment))
         .route("/deployments/{id}/logs", get(show_logs))
+        .route(
+            "/deployments/{id}/settings",
+            get(show_settings).post(change_settings),
+        )
         // New UI routes
         .route("/api-keys", get(show_api_keys).post(create_api_key))
         .route("/api-keys/{id}/delete", post(revoke_api_key))

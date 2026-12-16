@@ -1,4 +1,5 @@
 use axum::{
+    Json,
     body::Bytes,
     extract::{FromRef, FromRequestParts, Path, State},
     http::{StatusCode, request::Parts},
@@ -10,18 +11,32 @@ use std::env::temp_dir;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::spawn;
+use tokio::task::spawn_blocking;
+use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::archive::secure_extract;
-use crate::build::{build_image, image_name, remove_old_images};
+use crate::build::{build_image, new_image_name};
 use crate::crypto::{encode_hex, encrypt_secret};
-use crate::db::{claim_subdomain, create_stub_deployment, find_deployment};
+use crate::db::{
+    Deployment, claim_subdomain, create_stub_deployment, find_deployment, find_owned_deployment,
+};
 use crate::error::AppError;
-use crate::lifecycle::{remove_build_output, stop_instance};
+use crate::lifecycle::{
+    FailedStart, remove_build_output, remove_unused_versions, start_instance, stop_instance,
+};
 use crate::runtime::firecracker::{disk_path, disks_dir};
+use crate::settings::{AppSettings, SettingsChange, apply_settings};
 use crate::state::AppState;
 use crate::transmogrifier::{remove_extracted_files, transmogrify_docker_image};
+
+/// Time for the replaced version to finish the requests it already received.
+const DRAIN_TIME: Duration = Duration::from_secs(2);
+
+/// How much of a failed version's output the deploy response contains.
+const FAILURE_LOG_LINES: usize = 20;
 
 pub struct ApiUser {
     pub user_id: Uuid,
@@ -130,6 +145,8 @@ pub async fn deploy_handler(
     ))
 }
 
+const ARCHIVE_NAME: &str = "upload.tar.zst";
+
 /// Temporary directory of one deploy. Deleted on drop, so also when a step fails.
 struct UploadDir(PathBuf);
 
@@ -148,84 +165,142 @@ impl Drop for UploadDir {
     }
 }
 
-/// Builds the uploaded source and makes it the version that boots next. Returns the image name.
+/// Builds the uploaded source and replaces the running version with it. Returns the image name.
 async fn deploy(
     state: Arc<AppState>,
     deployment_id: String,
     archive: Bytes,
 ) -> Result<String, AppError> {
     let upload = UploadDir::create()?;
-    let archive_path = upload.0.join("upload.tar.zst");
-    let source_dir = upload.0.join("source");
-
-    // 1. Save archive to disk
-    fs::write(&archive_path, &archive)
+    fs::write(upload.0.join(ARCHIVE_NAME), &archive)
         .map_err(|e| AppError(format!("Failed to save upload: {}", e)))?;
     drop(archive); // up to 50 MB, and builds take minutes
 
-    // 2. Securely extract
+    // Also makes it safe to delete every version but the current one below
+    let _turn = state.deploys.lock(&deployment_id).await;
+    let image_name = new_image_name(&deployment_id);
+    let released = match build(upload, &image_name, state.runtime.boots_from_disk()).await {
+        Ok(()) => release(&state, &deployment_id, &image_name).await,
+        Err(e) => Err(e),
+    };
+
+    // Either the replaced version or the new one that failed
+    let cleaned_up = match find_deployment(&state.db, &deployment_id).await {
+        Ok(Some(current)) => remove_unused_versions(&deployment_id, &current.image_name).await,
+        Ok(None) => remove_build_output(&deployment_id).await,
+        Err(e) => Err(AppError(e.to_string())),
+    };
+    if let Err(e) = cleaned_up {
+        println!("⚠️ [API] Failed to clean up after deploying: {}", e.0);
+    }
+    released.map(|()| image_name)
+}
+
+/// Builds the image and microVM disk of a new version, without touching the one in use.
+async fn build(upload: UploadDir, image_name: &str, needs_disk: bool) -> Result<(), AppError> {
+    // 1. Securely extract
+    let (archive_path, source_dir) = (upload.0.join(ARCHIVE_NAME), upload.0.join("source"));
     fs::create_dir(&source_dir)
         .map_err(|e| AppError(format!("Failed to create extract dir: {}", e)))?;
-    secure_extract(&archive_path, &source_dir)?;
+    let target_dir = source_dir.clone();
+    spawn_blocking(move || secure_extract(&archive_path, &target_dir))
+        .await
+        .map_err(|e| AppError(format!("Extract task failed: {e}")))??;
 
-    // 3. Build image via Nixpacks
-    let image_name = image_name(&deployment_id);
-    let built = build_image(&source_dir, &image_name).await;
+    // 2. Build image via Nixpacks
+    build_image(&source_dir, image_name).await?;
     drop(upload);
 
-    // 4. Generate rootless ext4 microVM disk from the built image
-    let disk = match &built {
-        Ok(()) => {
-            transmogrify_docker_image(&image_name, &disk_path(&disks_dir(), &image_name)).await
+    // 3. Generate rootless ext4 microVM disk from the built image
+    let disk = disk_path(&disks_dir(), image_name);
+    match transmogrify_docker_image(image_name, &disk).await {
+        Err(e) if needs_disk => Err(e),
+        Err(e) => {
+            println!("⚠️ [API] Notice: could not generate ext4 disk for {image_name}: {e}");
+            Ok(())
         }
-        Err(_) => Ok(0),
-    };
+        Ok(_) => Ok(()),
+    }
+}
 
-    // 5. Switch to the new version, unless the app was deleted in the meantime
-    let _lock = state.locks.lock(&deployment_id).await;
-    let Some(current) = find_deployment(&state.db, &deployment_id)
+/// Starts the new version next to the old one. Visitors only move over, and the old one is only
+/// stopped, once the new one answers.
+async fn release(state: &AppState, deployment_id: &str, image_name: &str) -> Result<(), AppError> {
+    let _lock = state.locks.lock(deployment_id).await;
+    let current = find_deployment(&state.db, deployment_id)
         .await
         .map_err(|e| AppError(e.to_string()))?
-    else {
-        remove_build_output(&deployment_id).await?;
-        return Err(AppError(
-            "The app was deleted while it was being deployed".into(),
-        ));
-    };
-    built?;
-    if let Err(e) = disk {
-        if state.runtime.boots_from_disk() {
-            return Err(e);
+        .ok_or_else(|| AppError("The app was deleted while it was being deployed".into()))?;
+
+    let instance = start_instance(state, &current, image_name)
+        .await
+        .map_err(|failure| describe_failed_start(&current, &failure))?;
+    println!("[API] Now serving {image_name} with {}", instance.id);
+
+    if let Some(old_instance) = &current.container_id {
+        sleep(DRAIN_TIME).await;
+        println!("[API] Stopping old instance {old_instance}");
+        if let Err(e) = stop_instance(state, deployment_id, old_instance).await {
+            println!("⚠️ [API] Failed to stop old instance {old_instance}: {e}");
         }
-        println!(
-            "⚠️ [API] Notice: could not generate ext4 disk for {}: {}",
-            image_name, e
-        );
     }
+    Ok(())
+}
 
-    // If an old version of the app is running, stop it so the proxy boots the new version on next request
-    if let Some(container_id) = current.container_id {
-        println!("[API] Stopping old instance {container_id}");
-        stop_instance(
-            &state.db,
-            state.runtime.as_ref(),
-            &deployment_id,
-            &container_id,
-        )
-        .await?;
+/// Pure function: Explains to the owner why the new version was not released.
+fn describe_failed_start(current: &Deployment, failure: &FailedStart) -> AppError {
+    let mut message = format!("The new version did not start: {}.", failure.error.0);
+    if current.status != "PENDING" {
+        message.push_str(" The previous version stays in place.");
     }
-
-    sqlx::query(
-        "UPDATE deployments SET image_name = $1, status = 'SLEEPING', container_id = NULL, address = NULL WHERE id = $2"
-    )
-    .bind(&image_name)
-    .bind(&deployment_id)
-    .execute(&state.db).await.map_err(|e| AppError(e.to_string()))?;
-
-    if let Err(e) = remove_old_images(&image_name).await {
-        println!("⚠️ [API] {}", e.0);
+    message.push_str(&format!(
+        "\nApps must listen on the port in the PORT variable. This one may use {} MB of memory and {} seconds to start, which 'paas settings' can change.",
+        current.memory_mb(),
+        current.start_timeout_secs
+    ));
+    let logs = failure.logs.as_deref().unwrap_or_default().trim_end();
+    if !logs.is_empty() {
+        let lines: Vec<_> = logs.lines().collect();
+        let recent = &lines[lines.len().saturating_sub(FAILURE_LOG_LINES)..];
+        message.push_str(&format!("\n\nIts last output:\n{}", recent.join("\n")));
     }
-    Ok(image_name)
+    AppError(message)
+}
+
+async fn owned_deployment(
+    state: &AppState,
+    user: &ApiUser,
+    subdomain: &str,
+) -> Result<Deployment, AppError> {
+    find_owned_deployment(&state.db, subdomain, user.user_id)
+        .await
+        .map_err(|e| AppError(e.to_string()))?
+        .ok_or_else(|| AppError(format!("You have no app called {subdomain}")))
+}
+
+pub async fn show_settings_handler(
+    State(state): State<Arc<AppState>>,
+    Path(subdomain): Path<String>,
+    api_user: ApiUser,
+) -> Result<Json<AppSettings>, AppError> {
+    let deployment = owned_deployment(&state, &api_user, &subdomain).await?;
+    Ok(Json(AppSettings::of(&deployment)))
+}
+
+pub async fn change_settings_handler(
+    State(state): State<Arc<AppState>>,
+    Path(subdomain): Path<String>,
+    api_user: ApiUser,
+    Json(change): Json<SettingsChange>,
+) -> Result<Response, AppError> {
+    let deployment = owned_deployment(&state, &api_user, &subdomain).await?;
+    match AppSettings::of(&deployment).with(change) {
+        Ok(settings) => {
+            apply_settings(&state, &deployment.id, settings).await?;
+            Ok(Json(settings).into_response())
+        }
+        Err(message) => Ok((StatusCode::BAD_REQUEST, message).into_response()),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -237,7 +312,7 @@ pub async fn env_sync_handler(
     State(state): State<Arc<AppState>>,
     Path(subdomain): Path<String>,
     api_user: ApiUser,
-    axum::Json(payload): axum::Json<EnvSyncPayload>,
+    Json(payload): Json<EnvSyncPayload>,
 ) -> Result<impl IntoResponse, AppError> {
     println!(
         "[API] Received env sync request for subdomain: {}",

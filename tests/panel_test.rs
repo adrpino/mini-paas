@@ -132,6 +132,10 @@ async fn test_non_owner_cannot_see_or_change_app() {
     for (path, form) in [
         (format!("{}/stop", f.path), ""),
         (secrets.clone(), "key_name=INJECTED&secret_value=x"),
+        (
+            format!("{}/settings", f.path),
+            "memory_mb=256&start_timeout_secs=9",
+        ),
         (format!("{secrets}/{secret_id}/delete"), ""),
         (format!("{}/delete", f.path), ""),
     ] {
@@ -190,6 +194,39 @@ async fn test_logs_stay_readable_after_the_app_stops() {
         .await
         .unwrap();
     assert_eq!(kept, 0);
+}
+
+#[tokio::test]
+async fn test_settings_apply_from_the_next_start() {
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let path = format!("{}/settings", f.path);
+    let (_, page) = f.page(&f.owner, &path).await;
+    assert!(page.contains(r#"value="128""#) && page.contains(r#"value="5""#));
+
+    let rejected = f
+        .app
+        .submit(&f.owner, &path, "memory_mb=1&start_timeout_secs=9")
+        .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let page = rejected.text().await.unwrap();
+    assert!(page.contains("Memory must be between"), "{page}");
+
+    // The timeout only matters at the next start, so it is no reason to stop the app
+    f.app
+        .submit(&f.owner, &path, "memory_mb=128&start_timeout_secs=9")
+        .await;
+    assert_eq!(f.status().await.as_deref(), Some("RUNNING"));
+
+    f.app
+        .submit(&f.owner, &path, "memory_mb=512&start_timeout_secs=9")
+        .await;
+    let deployment = f.app.deployment(HOST).await.unwrap();
+    assert_eq!(deployment.status, "SLEEPING");
+    assert_eq!(deployment.memory_limit_mb, Some(512));
+    assert_eq!(deployment.start_timeout_secs, 9);
+    assert_eq!(f.app.runtime.active_instances_count().await, 0);
 }
 
 #[tokio::test]

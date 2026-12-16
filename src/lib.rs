@@ -11,5 +11,7 @@ pub mod proxy;
 pub mod reaper;
 pub mod router;
 pub mod runtime;
+pub mod settings;
 pub mod state;
 pub mod transmogrifier;
+pub mod tunnel;

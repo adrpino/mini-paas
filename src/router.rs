@@ -9,7 +9,10 @@ use time::Duration;
 use tower_sessions::{Expiry, SessionManagerLayer};
 use tower_sessions_sqlx_store::PostgresStore;
 
-use crate::api::{create_app_handler, deploy_handler, env_sync_handler};
+use crate::api::{
+    change_settings_handler, create_app_handler, deploy_handler, env_sync_handler,
+    show_settings_handler,
+};
 use crate::panel;
 use crate::proxy::handle_proxy;
 use crate::state::AppState;
@@ -28,6 +31,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/apps/{subdomain}", post(create_app_handler))
         .route("/deploy/{subdomain}", post(deploy_handler))
         .route("/env/{subdomain}", post(env_sync_handler))
+        .route(
+            "/settings/{subdomain}",
+            get(show_settings_handler).post(change_settings_handler),
+        )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES));
 
     Router::new()

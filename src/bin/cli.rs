@@ -1,10 +1,12 @@
 use clap::{Parser, Subcommand};
+use mini_paas::settings::{AppSettings, SettingsChange};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::exit;
 
 #[derive(Parser)]
 #[command(name = "paas")]
@@ -27,6 +29,15 @@ enum Commands {
     EnvPush,
     /// Deploy the current project to the server
     Deploy,
+    /// Show or change the app's settings
+    Settings {
+        /// Memory the app may use. Changing it puts the app to sleep until its next visit
+        #[arg(long, value_name = "MB")]
+        memory: Option<i32>,
+        /// How long the app may take to answer after it starts
+        #[arg(long, value_name = "SECONDS")]
+        start_timeout: Option<i32>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -284,13 +295,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if res.status().is_success() {
                 println!("✅ Deployment successful!");
                 println!(
-                    "🌐 Your app will be live at: {}",
+                    "🌐 Your app is live at: {}",
                     app_url(&config.server_url, &project.subdomain)
                 );
             } else {
                 let err = res.text().await?;
-                return Err(format!("Deployment failed: {err}").into());
+                eprintln!("❌ Deployment failed. {err}");
+                exit(1);
             }
+        }
+        Commands::Settings {
+            memory,
+            start_timeout,
+        } => {
+            let config = load_config();
+            let api_key = config
+                .api_key
+                .ok_or("Not logged in. Run 'paas login' first.")?;
+            let project =
+                load_project_config().ok_or("Project not initialized. Run 'paas init' first.")?;
+            let url = format!("{}/api/settings/{}", config.server_url, project.subdomain);
+
+            let request = if memory.is_none() && start_timeout.is_none() {
+                client.get(url)
+            } else {
+                client.post(url).json(&SettingsChange {
+                    memory_mb: memory,
+                    start_timeout_secs: start_timeout,
+                })
+            };
+            let res = request.bearer_auth(api_key).send().await?;
+            if !res.status().is_success() {
+                eprintln!("❌ {}", res.text().await?);
+                exit(1);
+            }
+            let settings: AppSettings = res.json().await?;
+            println!("Memory:        {} MB", settings.memory_mb);
+            println!("Start timeout: {} seconds", settings.start_timeout_secs);
         }
     }
     Ok(())

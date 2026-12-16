@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, broadcast};
 
 use crate::error::AppError;
 use crate::lifecycle::AppLocks;
@@ -23,8 +23,15 @@ pub fn database_url() -> String {
     })
 }
 
-/// Outcome of a cold start, shared by every request that waits for it: the address or an error message.
-pub type ColdStart = Arc<OnceCell<Result<SocketAddr, String>>>;
+/// A started app.
+#[derive(Clone, Debug)]
+pub struct Instance {
+    pub id: String,
+    pub address: SocketAddr,
+}
+
+/// Outcome of a cold start, shared by every request that waits for it: the instance or an error message.
+pub type ColdStart = Arc<OnceCell<Result<Instance, String>>>;
 
 /// Development default. It is in the public repository, so it protects nothing.
 pub const PUBLIC_MASTER_KEY: &str = "01234567890123456789012345678901";
@@ -38,6 +45,11 @@ pub struct AppState {
     /// Cold starts in progress, by deployment ID.
     pub cold_starts: Mutex<HashMap<String, ColdStart>>,
     pub locks: AppLocks,
+    /// Held during a whole deploy, so those of one app run one after the other. Unlike `locks`, it
+    /// does not keep visitors waiting for the build.
+    pub deploys: AppLocks,
+    /// Announces the IDs of stopped instances, so their open connections can be closed.
+    pub stopped: broadcast::Sender<String>,
 }
 
 impl AppState {
@@ -96,6 +108,8 @@ impl AppState {
             master_key,
             cold_starts: Mutex::default(),
             locks: AppLocks::default(),
+            deploys: AppLocks::default(),
+            stopped: broadcast::Sender::new(64),
         }
     }
 }

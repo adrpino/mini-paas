@@ -1,6 +1,7 @@
 mod common;
 
 use common::{TestApp, Tool, command_succeeds, example, kernel_path, missing_image, missing_tools};
+use mini_paas::build::image_repository;
 use mini_paas::db::get_instance_logs;
 use mini_paas::lifecycle::delete_app;
 use mini_paas::proxy::wait_for_http;
@@ -21,7 +22,9 @@ use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tempfile::{TempDir, tempdir};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 
 #[test]
@@ -137,6 +140,17 @@ fn microvm_runtime() -> (TempDir, FirecrackerRuntime) {
         NETWORK.clone(),
     )
     .unwrap();
+    (temp, runtime)
+}
+
+/// Deploying finds its disks through an environment variable, so these tests run one at a time.
+static DEPLOYS: Mutex<()> = Mutex::const_new(());
+
+/// Like `microvm_runtime`, for tests that deploy. The caller must hold `DEPLOYS`.
+fn deploying_runtime() -> (TempDir, FirecrackerRuntime) {
+    let (temp, runtime) = microvm_runtime();
+    // SAFETY: the tests that read this variable hold `DEPLOYS`, and Rust guards its own access.
+    unsafe { set_var("FIRECRACKER_DISKS_DIR", temp.path().join("disks")) };
     (temp, runtime)
 }
 
@@ -340,13 +354,13 @@ async fn test_examples_run_in_microvms_and_leave_nothing_behind() {
     if missing_microvm_tools() || missing_tools(&[Tool::Nixpacks]) {
         return;
     }
-    let (temp, runtime) = microvm_runtime();
+    let _turn = DEPLOYS.lock().await;
+    let (temp, runtime) = deploying_runtime();
     let Some(app) = TestApp::start(runtime).await else {
         return;
     };
     let disks = temp.path().join("disks");
-    // SAFETY: no other test in this binary reads or writes this variable.
-    unsafe { set_var("FIRECRACKER_DISKS_DIR", &disks) };
+
     let user = app.create_user(false).await;
 
     for (name, greeting, log) in [
@@ -395,7 +409,7 @@ async fn test_examples_run_in_microvms_and_leave_nothing_behind() {
         // The second version replaces the image of the first
         files.push(("version.txt".to_string(), "2".to_string()));
         deploy(&files).await;
-        let image = deployment.image_name;
+        let image = image_repository(&deployment.id);
         let filter = format!("label=mini-paas.app={image}");
         let images = || docker_output(&["images", "--all", "--quiet", "--filter", &filter]);
         assert_eq!(images().lines().count(), 1, "{name}");
@@ -409,4 +423,84 @@ async fn test_examples_run_in_microvms_and_leave_nothing_behind() {
         let cache = docker_output(&["builder", "du", "--verbose", "--filter", &cache]);
         assert!(!cache.contains("cached mount"), "{name}: {cache}");
     }
+}
+
+/// Sends back what it receives over an upgraded connection, and its version and memory otherwise.
+const NODE_SERVER: &str = r#"
+const server = require("http").createServer((request, response) =>
+    response.end(`VERSION ${Math.round(require("os").totalmem() / 1048576)}`));
+server.on("upgrade", (request, socket) => {
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+    socket.pipe(socket);
+});
+server.listen(process.env.PORT);
+"#;
+
+/// A failed version next to the running one, WebSockets, and more memory.
+#[tokio::test]
+async fn test_running_microvm_survives_a_failed_deploy() {
+    if missing_microvm_tools() || missing_tools(&[Tool::Nixpacks]) {
+        return;
+    }
+    let _turn = DEPLOYS.lock().await;
+    let (temp, runtime) = deploying_runtime();
+    let Some(app) = TestApp::start(runtime).await else {
+        return;
+    };
+    let user = app.create_user(false).await;
+    let host = "live.localhost";
+    let deploy = async |source: &str| {
+        let files = [
+            ("package.json", r#"{"scripts":{"start":"node index.js"}}"#),
+            ("index.js", source),
+        ];
+        let deployed = app.deploy(&user, host, &files).await;
+        (deployed.status(), deployed.text().await.unwrap())
+    };
+    let (status, message) = deploy(&NODE_SERVER.replace("VERSION", "v1")).await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+    let deployment = app.deployment(host).await.unwrap();
+
+    let mut socket = TcpStream::connect(app.addr).await.unwrap();
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut received = [0; 1024];
+    let length = socket.read(&mut received).await.unwrap();
+    assert!(received[..length].starts_with(b"HTTP/1.1 101 "));
+
+    let (status, message) = deploy("throw new Error('bad release')").await;
+    assert!(!status.is_success());
+    assert!(message.contains("Error: bad release"), "{message}");
+    assert!(!message.contains("Kernel panic"), "{message}");
+    assert_eq!(app.runtime.active_vm_count().await, 1);
+    assert_eq!(read_dir(temp.path().join("disks")).unwrap().count(), 1);
+
+    // The connection opened before that still works
+    socket.write_all(b"ping").await.unwrap();
+    let length = socket.read(&mut received).await.unwrap();
+    assert_eq!(&received[..length], b"ping");
+
+    // Changing the memory stops the app, which closes the connection
+    let memory = async || {
+        let body = app.visit(host).await.text().await.unwrap();
+        let memory = body.strip_prefix("v1 ").expect(&body);
+        memory.parse::<u32>().unwrap()
+    };
+    let before = memory().await;
+    let path = format!("/panel/deployments/{}/settings", deployment.id);
+    app.submit(&user, &path, "memory_mb=512").await;
+    let closed = timeout(Duration::from_secs(5), socket.read(&mut received)).await;
+    assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+    let after = memory().await;
+    assert!(before <= 128 && after > 400, "{before} MB, then {after} MB");
+
+    let (status, message) = deploy(&NODE_SERVER.replace("VERSION", "v2")).await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+    let body = app.visit(host).await.text().await.unwrap();
+    assert!(body.starts_with("v2 "), "{body}");
+    assert_eq!(app.runtime.active_vm_count().await, 1);
+    delete_app(&app.state, &deployment.id).await.unwrap();
+    assert_eq!(app.runtime.active_vm_count().await, 0);
 }

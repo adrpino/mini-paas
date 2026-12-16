@@ -32,6 +32,8 @@ A self-hosted Platform-as-a-Service (PaaS) built in Rust. It automates the full 
 * **The Image Transmogrifier (`src/transmogrifier.rs`):** Automatically converts OCI/Docker images into bootable `ext4` MicroVM disks, without root, using `mkfs.ext4 -d` and a generated init script (`src/runtime/guest.rs`).
 * **MicroVM Networking (`src/runtime/network.rs`):** One pre-created TAP device and private `/30` subnet (`10.231.0.0/16`) per microVM, so the server needs no root. Guests reach the internet, but not each other, the host or the local network.
 * **Dynamic Routing & Scale-to-Zero (`src/proxy.rs` & `src/reaper.rs`):** Subdomain-based proxying with automatic cold-starts on incoming requests and automatic teardown of idle instances.
+* **Safe Deploys:** A new version starts next to the running one, and visitors only move over once it answers. If it fails to start, the old version keeps running and `paas deploy` shows what the new one printed.
+* **WebSockets (`src/tunnel.rs`):** Proxied like normal requests. Their traffic keeps the app awake; after 5 minutes without any, they are closed.
 * **App Logs:** The dashboard shows what each app prints, live, and keeps the output of its last stopped instance (64 KB each), so you can see why it crashed.
 * **Zero-Config Builds (Nixpacks):** Automated language and runtime detection (Node.js, Python, Rust, Go, etc.) without requiring Dockerfiles.
 * **Military-Grade Secret Encryption (`src/crypto.rs`):** Environment variables encrypted at rest with **ChaCha20-Poly1305** and protected in RAM with zeroizing `SecretString`.
@@ -147,11 +149,16 @@ paas env-push
 
 # Build and deploy
 paas deploy
+
+# Show or change the app's limits (also under Settings in the dashboard)
+paas settings --memory 512 --start-timeout 30
 ```
 
 Access your application live at `http://my-app.localhost:18080`!
 
-Apps must listen on the port in the `PORT` environment variable, which is always 3000. If yours does not start, open its **Logs** in the dashboard.
+Apps must listen on the port in the `PORT` environment variable, which is always 3000. By default they get 128 MB of memory and 15 seconds to answer after starting. If yours does not start, open its **Logs** in the dashboard.
+
+During a deploy, both versions run for a moment. If yours changes a database when it starts, the old version must be able to cope with that.
 
 Scripts can set `PAAS_API_KEY` instead of running `paas login`.
 
@@ -172,7 +179,7 @@ make dev
 Apps deployed while running on Docker work too, as long as their disk is still in `FIRECRACKER_DISKS_DIR`. With `make dev` that is `~/.mini-paas/disks`. If you run the server another way, set it, because it defaults to a folder in `/tmp` that is usually emptied on reboot.
 
 **Good to know**
-* Up to 32 microVMs run at once. For more, run `sudo PAAS_TAP_COUNT=100 scripts/setup_firecracker.sh`.
+* Up to 32 microVMs run at once. A deploy briefly needs one more than usual. For more, run `sudo PAAS_TAP_COUNT=100 scripts/setup_firecracker.sh`.
 * Apps cannot connect to the host or to private addresses, so a database must be reachable over the internet.
 * Apps run as root inside their microVM, whatever user the image specifies. Images need `/bin/sh` and `mount`, which Nixpacks images have.
 * Files an app writes stay on its disk between cold starts, and are lost on the next deploy.
@@ -191,8 +198,10 @@ mini-paas/
 │   ├── lib.rs               # Library root exposing core modules
 │   ├── proxy.rs             # Reverse proxy, health prober & cold-start routing
 │   ├── reaper.rs            # Scale-to-zero background garbage collector
-│   ├── lifecycle.rs         # Stopping and deleting apps without leftovers
+│   ├── lifecycle.rs         # Starting, stopping and deleting apps without leftovers
 │   ├── logs.rs              # Size-limited app output
+│   ├── settings.rs          # Memory and start timeout per app
+│   ├── tunnel.rs            # WebSockets and other upgraded connections
 │   ├── transmogrifier.rs    # Rootless OCI-to-ext4 disk generator (mkfs.ext4 -d)
 │   ├── crypto.rs            # ChaCha20-Poly1305 encryption & hex encoding
 │   ├── db.rs                # PostgreSQL migrations, models & queries

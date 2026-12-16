@@ -1,4 +1,6 @@
 use crate::error::AppError;
+use crate::settings::AppSettings;
+use crate::state::Instance;
 use argon2::{
     Argon2,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
@@ -89,6 +91,13 @@ pub struct Deployment {
     pub memory_limit_mb: Option<i32>,
     pub scale_to_zero: Option<bool>,
     pub last_accessed_at: Option<OffsetDateTime>,
+    pub start_timeout_secs: i32,
+}
+
+impl Deployment {
+    pub fn memory_mb(&self) -> i32 {
+        self.memory_limit_mb.unwrap_or(128)
+    }
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -119,6 +128,19 @@ pub async fn get_deployments_for_user(
     .bind(user_id)
     .fetch_all(pool)
     .await
+}
+
+/// Fetches the deployment of a subdomain only if it belongs to the user.
+pub async fn find_owned_deployment(
+    pool: &PgPool,
+    subdomain: &str,
+    user_id: uuid::Uuid,
+) -> Result<Option<Deployment>, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM deployments WHERE subdomain = $1 AND user_id = $2")
+        .bind(subdomain)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
 }
 
 /// Fetches a deployment only if the user may manage it (owner or admin).
@@ -237,6 +259,55 @@ pub async fn delete_expired_sessions(pool: &PgPool) -> Result<u64, sqlx::Error> 
         .execute(pool)
         .await?;
     Ok(result.rows_affected())
+}
+
+/// Makes an instance the one that visitors reach.
+pub async fn set_deployment_running(
+    pool: &PgPool,
+    id: &str,
+    image_name: &str,
+    instance: &Instance,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        UPDATE deployments
+        SET status = 'RUNNING', image_name = $1, container_id = $2, address = $3,
+            last_accessed_at = CURRENT_TIMESTAMP
+        WHERE id = $4
+        "#,
+    )
+    .bind(image_name)
+    .bind(&instance.id)
+    .bind(instance.address.to_string())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Postpones putting the app to sleep.
+pub async fn record_visit(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE deployments SET last_accessed_at = CURRENT_TIMESTAMP WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn save_settings(
+    pool: &PgPool,
+    id: &str,
+    settings: AppSettings,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE deployments SET memory_limit_mb = $1, start_timeout_secs = $2 WHERE id = $3",
+    )
+    .bind(settings.memory_mb)
+    .bind(settings.start_timeout_secs)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn set_deployment_sleeping(pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
