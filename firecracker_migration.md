@@ -31,12 +31,12 @@ To achieve the highest degree of security, predictability, and simplicity, we by
 
 ### The End-to-End Workflow & Migration Progress
 
-> **Note:** The phases below are implemented as components, but the engine does not run apps end to end yet. See [Firecracker Status](README.md#firecracker-status) for the remaining gaps.
+> **Note:** The engine runs apps end to end. See [Running Apps in MicroVMs](README.md#running-apps-in-microvms-linux) for setup and current limits. Not done yet: the `jailer`.
 
 - [x] **Phase 0: Runtime Decoupling & The Mock-First Strategy** *(Completed)*
 - [x] **Phase A: Image Building & Transmogrification (Rootless Ext4)** *(Completed)*
 - [x] **Phase B: Process & VM Lifecycle Management (Firecracker REST Daemon)** *(Completed)*
-- [x] **Phase C: Host & Guest Networking (slirp4netns / Kernel TAP)** *(Completed)*
+- [x] **Phase C: Host & Guest Networking (Kernel TAP)** *(Completed)*
 - [x] **Phase D: Proxy & Scaling Integration (Axum & Reaper)** *(Completed)*
 
 ---
@@ -100,11 +100,11 @@ Integrated `firecracker-client` (`fc-sdk` & `fc-api`) with full lifecycle manage
 
 ### [x] Phase C: Host & Guest Networking (Safe & Configurable)
 **Status: COMPLETED**
-Implemented in `src/runtime/network.rs` with dual-mode isolation support:
-1. **Deterministic MAC Address Generator:** Pure function hashing VM instance IDs into valid locally administered unicast MACs (`06:xx:xx:xx:xx:xx`).
-2. **Dedicated `/30` Point-to-Point Subnets:** Pure subnet allocation function calculating Host Gateway IP and Guest IP pairs within `172.19.0.0/16` for up to 16,384 concurrent VMs.
-3. **Linux Kernel TAP Device Guard:** RAII guard (`TapDeviceGuard`) that creates and sets up host TAP interfaces and automatically destroys them on drop.
-4. **Interface Name Enforcement:** Formats and constrains TAP device names to strictly `<= 15` chars (`IFNAMSIZ - 1`).
+Implemented in `src/runtime/network.rs` and `scripts/setup_network.sh`:
+1. **Deterministic MAC Addresses:** Derived from the guest IP (`06:00:<ip>`), so the host knows them before the guest boots.
+2. **Dedicated `/30` Point-to-Point Subnets:** `NetworkSlot` calculates the host and guest addresses within `10.231.0.0/16` for up to 16,384 concurrent VMs.
+3. **TAP Device Pool:** `scripts/setup_network.sh` creates the devices as root once; `NetworkPool` leases one to each running microVM, so the server needs no privileges.
+4. **Firewall:** Guests reach the internet, but not the host, each other, or private networks.
 5. **Testing Suite:** Added `tests/network_test.rs` validating MAC generation, IP boundary math, kernel boot argument formatting, and interface constraints.
 
 ---
@@ -128,7 +128,7 @@ We reject unmaintained or dead packages (such as `bollard` or `firecracker-conta
 2. **`reqwest` / `hyper`:** 
    * *Status:* Standard Rust HTTP client stack used under the hood by the SDK to communicate over UNIX Domain Sockets.
 3. **`tokio::process::Command`:** 
-   * *Status:* Rust standard library async process executor to launch, monitor, and clean up the `firecracker` and `slirp4netns` daemons.
+   * *Status:* Rust standard library async process executor to launch, monitor, and clean up the `firecracker` process.
 
 ---
 

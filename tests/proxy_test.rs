@@ -1,21 +1,24 @@
 mod common;
 
 use async_trait::async_trait;
+use axum::{Router, response::Redirect, routing::get};
 use common::{TestApp, Tool, missing_tools, node_fixture};
 use mini_paas::{
     build::build_image,
     error::AppError,
-    proxy::{build_target_url, extract_subdomain, wait_for_http},
+    proxy::{extract_subdomain, wait_for_http},
     reaper::reap_idle_deployments,
     runtime::{AppRuntime, docker::DockerRuntime, mock::LocalMockRuntime},
 };
 use reqwest::{Client, Response, StatusCode};
 use sqlx::{PgPool, query};
 use std::{
+    net::SocketAddr,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 use tokio::{
+    net::TcpListener,
     spawn,
     time::{sleep, timeout},
 };
@@ -55,22 +58,15 @@ fn test_pure_extract_subdomain() {
     assert_eq!(extract_subdomain(None), "unknown");
 }
 
-#[test]
-fn test_pure_build_target_url() {
-    assert_eq!(
-        build_target_url("127.0.0.1", 3000, Some("/test")),
-        "http://127.0.0.1:3000/test"
-    );
-    assert_eq!(
-        build_target_url("172.19.0.2", 8080, None),
-        "http://172.19.0.2:8080"
-    );
-}
-
 #[tokio::test]
 async fn test_wait_for_http_timeout_on_closed_port() {
     let client = Client::new();
-    let res = wait_for_http(&client, "127.0.0.1", 59999, Duration::from_millis(200)).await;
+    let res = wait_for_http(
+        &client,
+        "127.0.0.1:59999".parse().unwrap(),
+        Duration::from_millis(200),
+    )
+    .await;
     assert!(res.is_err(), "wait_for_http must time out on closed port");
 }
 
@@ -89,7 +85,7 @@ async fn test_cold_start_reap_and_rewake_cycle() {
     assert_eq!(cold.text().await.unwrap(), body);
     let running = app.deployment(host).await.unwrap();
     assert_eq!(running.status, "RUNNING");
-    assert!(running.container_id.is_some() && running.internal_port.is_some());
+    assert!(running.container_id.is_some() && running.address.is_some());
 
     // Warm hit reuses the instance
     assert_eq!(app.visit(host).await.status(), StatusCode::OK);
@@ -105,11 +101,69 @@ async fn test_cold_start_reap_and_rewake_cycle() {
     assert_eq!(app.runtime.active_instances_count().await, 0);
     let sleeping = app.deployment(host).await.unwrap();
     assert_eq!(sleeping.status, "SLEEPING");
-    assert!(sleeping.internal_port.is_none());
+    assert!(sleeping.address.is_none());
 
     // Re-wake
     assert_eq!(app.visit(host).await.text().await.unwrap(), body);
     assert_eq!(app.runtime.active_instances_count().await, 1);
+}
+
+#[tokio::test]
+async fn test_apps_boot_again_when_their_instance_is_gone() {
+    let Some(app) = TestApp::start(LocalMockRuntime::with_response("up")).await else {
+        return;
+    };
+    let host = "restart.localhost";
+    app.insert_sleeping_app(None, host, "img").await;
+    app.visit(host).await;
+
+    // A crash or a server restart leaves the database saying it is running
+    app.stop_instance(host).await;
+    assert_eq!(app.deployment(host).await.unwrap().status, "RUNNING");
+    for response in visit_concurrently(&app, host, 5).await {
+        assert_eq!(response.text().await.unwrap(), "up");
+    }
+    assert_eq!(app.runtime.active_instances_count().await, 1);
+}
+
+/// Runs every app as an already listening server.
+struct FixedAddressRuntime(SocketAddr);
+
+#[async_trait]
+impl AppRuntime for FixedAddressRuntime {
+    async fn start_app(
+        &self,
+        image_name: &str,
+        _container_port: &str,
+        _memory_limit_mb: i64,
+        _env_vars: Vec<String>,
+    ) -> Result<(String, SocketAddr), AppError> {
+        Ok((image_name.to_string(), self.0))
+    }
+
+    async fn stop_app(&self, _instance_id: &str) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+/// Following them would let an app read services that only this host can reach.
+#[tokio::test]
+async fn test_redirects_go_to_the_visitor_instead_of_being_followed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route("/", get(|| async { Redirect::to("/internal") }))
+        .route("/internal", get(|| async { "host-only data" }));
+    spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let Some(app) = TestApp::start(FixedAddressRuntime(address)).await else {
+        return;
+    };
+    let host = "redirect.localhost";
+    app.insert_sleeping_app(None, host, "img").await;
+    let response = app.visit(host).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()["location"], "/internal");
 }
 
 #[tokio::test]
@@ -164,10 +218,10 @@ impl AppRuntime for UnresponsiveRuntime {
         _container_port: &str,
         _memory_limit_mb: i64,
         _env_vars: Vec<String>,
-    ) -> Result<(String, u16), AppError> {
+    ) -> Result<(String, SocketAddr), AppError> {
         self.started.fetch_add(1, Ordering::SeqCst);
         self.running.fetch_add(1, Ordering::SeqCst);
-        Ok((image_name.to_string(), 1)) // nothing listens on port 1
+        Ok((image_name.to_string(), ([127, 0, 0, 1], 1).into())) // nothing listens on port 1
     }
 
     async fn stop_app(&self, _instance_id: &str) -> Result<(), AppError> {

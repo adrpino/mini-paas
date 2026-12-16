@@ -154,6 +154,9 @@ pub async fn deploy_handler(
     let target_disk_path = disks_dir.join(disk_file_name);
 
     if let Err(e) = transmogrify_docker_image(&image_name, &target_disk_path).await {
+        if state.runtime.boots_from_disk() {
+            return Err(e);
+        }
         println!(
             "⚠️ [API] Notice: could not generate ext4 disk for {}: {}",
             image_name, e
@@ -180,7 +183,7 @@ pub async fn deploy_handler(
     }
 
     sqlx::query(
-        "UPDATE deployments SET image_name = $1, status = 'SLEEPING', container_id = NULL, internal_port = NULL WHERE id = $2"
+        "UPDATE deployments SET image_name = $1, status = 'SLEEPING', container_id = NULL, address = NULL WHERE id = $2"
     )
     .bind(&image_name)
     .bind(&claimed.id)

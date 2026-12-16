@@ -8,19 +8,19 @@ async fn test_mock_runtime_direct_lifecycle() {
     assert_eq!(runtime.active_instances_count().await, 0);
 
     // 1. Start a mock application instance
-    let (instance_id, port) = runtime
+    let (instance_id, address) = runtime
         .start_app("mock-image:latest", "3000/tcp", 128, vec![])
         .await
         .expect("Failed to start mock app");
 
-    assert!(port > 0, "Expected a valid assigned port");
+    assert!(address.port() > 0, "Expected a valid assigned port");
     assert!(runtime.is_running(&instance_id).await);
     assert_eq!(runtime.active_instances_count().await, 1);
 
     // 2. Send an HTTP request to the running mock instance
     let client = Client::new();
     let res = client
-        .get(format!("http://127.0.0.1:{}/test-path", port))
+        .get(format!("http://{}/test-path", address))
         .send()
         .await
         .expect("Failed to reach mock HTTP server");
@@ -45,14 +45,14 @@ async fn test_mock_runtime_custom_response() {
     let custom_body = "Hello from customized mock microservice!";
     let runtime = LocalMockRuntime::with_response(custom_body);
 
-    let (instance_id, port) = runtime
+    let (instance_id, address) = runtime
         .start_app("my-custom-service:v1", "8080/tcp", 256, vec![])
         .await
         .expect("Failed to start mock app with custom response");
 
     let client = Client::new();
     let res = client
-        .get(format!("http://127.0.0.1:{}", port))
+        .get(format!("http://{}", address))
         .send()
         .await
         .expect("Failed to reach mock instance");

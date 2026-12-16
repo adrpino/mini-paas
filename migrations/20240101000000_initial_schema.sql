@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS deployments (
     image_name TEXT NOT NULL,
     status TEXT NOT NULL, -- 'RUNNING' or 'SLEEPING'
     container_id TEXT,
-    internal_port INTEGER,
+    address TEXT, -- 'ip:port' the proxy forwards to while RUNNING
     memory_limit_mb INTEGER DEFAULT 128,
     scale_to_zero BOOLEAN DEFAULT TRUE,
     last_accessed_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP

@@ -1,6 +1,9 @@
 use std::env::var;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::select;
+use tokio::signal::ctrl_c;
+use tokio::signal::unix::{SignalKind, signal};
 
 use mini_paas::db::{run_migrations, seed_admin};
 use mini_paas::error::AppError;
@@ -17,6 +20,14 @@ fn parse_port(value: Option<&str>) -> Result<u16, AppError> {
         Some(port) => port
             .parse()
             .map_err(|_| AppError(format!("PAAS_PORT is not a valid port: {port}"))),
+    }
+}
+
+async fn shutdown_signal() {
+    let mut terminate = signal(SignalKind::terminate()).expect("Failed to listen for SIGTERM");
+    select! {
+        _ = ctrl_c() => {}
+        _ = terminate.recv() => {}
     }
 }
 
@@ -58,7 +69,11 @@ async fn main() {
         });
     println!("🎧 Listening for traffic on http://0.0.0.0:{port}");
 
-    axum::serve(listener, app).await.unwrap();
+    // Returning from main, unlike being killed by the signal, stops the microVMs as well
+    select! {
+        result = axum::serve(listener, app) => result.unwrap(),
+        () = shutdown_signal() => println!("👋 Shutting down"),
+    }
 }
 
 #[cfg(test)]

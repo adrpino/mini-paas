@@ -1,9 +1,10 @@
-use std::fs::{self, create_dir_all, remove_file};
+use std::fs::{self, create_dir_all, remove_file, rename};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use uuid::Uuid;
 
 use crate::error::AppError;
+use crate::runtime::guest::{ImageConfig, install_init};
 
 /// Minimum size in MB required for a functional ext4 filesystem with journal and inode tables.
 pub const MIN_EXT4_SIZE_MB: u64 = 20;
@@ -209,12 +210,33 @@ fn remove_extracted_files(dir: &Path) {
     }
 }
 
-/// Transmogrifies a Docker image into a rootless ext4 MicroVM disk.
+/// Reads how an image starts its app.
+fn inspect_image(image_name: &str) -> Result<ImageConfig, AppError> {
+    let output = Command::new("docker")
+        .args([
+            "image",
+            "inspect",
+            "--format",
+            "{{json .Config}}",
+            image_name,
+        ])
+        .output()
+        .map_err(|e| AppError(format!("Failed to execute 'docker inspect': {}", e)))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError(format!("Docker inspect failed: {}", err.trim())));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| AppError(format!("Unexpected 'docker inspect' output: {}", e)))
+}
+
+/// Transmogrifies a Docker image into a rootless, bootable ext4 MicroVM disk.
 /// Uses a temporary container export to extract files, then builds the disk.
 pub async fn transmogrify_docker_image(
     image_name: &str,
     output_disk: &Path,
 ) -> Result<u64, AppError> {
+    let config = inspect_image(image_name)?;
     let temp_id = format!("paas-export-{}", Uuid::new_v4());
     let temp_extract_dir = std::env::temp_dir().join(format!("paas-extract-{}", temp_id));
 
@@ -260,8 +282,17 @@ pub async fn transmogrify_docker_image(
         return Err(AppError(format!("Docker export failed: {}", err.trim())));
     }
 
-    // 4. Build rootless ext4 disk
-    let result = transmogrify_directory(&temp_extract_dir, output_disk);
+    // 4. Build rootless ext4 disk under a temporary name, so nothing boots a half-written one and
+    // a microVM still running from the old disk keeps its file
+    let partial_disk = output_disk.with_extension(format!("{}.partial", temp_id));
+    let result = install_init(&temp_extract_dir, &config)
+        .and_then(|()| transmogrify_directory(&temp_extract_dir, &partial_disk))
+        .and_then(|size_mb| {
+            rename(&partial_disk, output_disk)
+                .map_err(|e| AppError(format!("Failed to store disk: {}", e)))?;
+            Ok(size_mb)
+        });
+    let _ = remove_file(&partial_disk); // only still there after a failure
 
     // 5. Cleanup temporary extracted files
     remove_extracted_files(&temp_extract_dir);
